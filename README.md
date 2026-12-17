@@ -14,6 +14,16 @@ It's a single Python script with no dependencies beyond what macOS ships with.
 
 ## Install
 
+With Homebrew:
+
+```sh
+brew install kaboomtastic/tap/rex-linear
+tickets shortcut
+tickets login
+```
+
+Or from a clone, which installs to `~/.local/bin` and adds the shortcut for you:
+
 ```sh
 git clone https://github.com/Kaboomtastic/rex-linear.git
 cd rex-linear
@@ -21,9 +31,18 @@ cd rex-linear
 tickets login
 ```
 
-`install.sh` copies `bin/tickets` to `~/.local/bin` and adds the cmd+i shortcut from `rex/tickets.lua` to your Rex config. Run it again after pulling changes.
+`tickets shortcut` adds the cmd+i shortcut to your Rex config (`~/.config/rex/init.lua`, or `$REX_CONFIG`), between `rex-linear: begin` and `rex-linear: end` markers. Run it again whenever you like; it only updates that block.
 
 `tickets login` asks for a Linear API key (create one under Settings → Account → Security & access), checks it with Linear, and saves it in the macOS Keychain. You can set `LINEAR_API_KEY` instead.
+
+## Updating
+
+About once a day, the live view checks GitHub for a new release. When there is one, a line above the footer says so and how to update:
+
+- Homebrew: `brew upgrade rex-linear`
+- From a clone: `git pull`, then `./install.sh`
+
+After updating, run `tickets shortcut` in case the Rex shortcut changed. Set `TICKETS_NO_UPDATE_CHECK=1` to turn the check off. It asks GitHub's public API for the latest release and sends nothing else.
 
 ## Commands
 
@@ -33,6 +52,8 @@ tickets login
 | `tickets pane` | Open the live view in a Rex pane beside the current one |
 | `tickets watch` | Run the live view in the current terminal |
 | `tickets login` / `tickets logout` | Save or remove the Linear API key |
+| `tickets shortcut` | Add or update the cmd+i shortcut in your Rex config |
+| `tickets --version` | Show the installed version |
 
 In Rex, cmd+i opens the live view in a floating pane. Press it again, or `q`, to close it.
 
@@ -64,10 +85,15 @@ In Rex, cmd+i opens the live view in a floating pane. Press it again, or `q`, to
 ## Data and privacy
 
 - The API key lives in the macOS Keychain, under the service name `tickets-cli-linear`. It is only sent to Linear.
+- Once a day, the live view asks GitHub's public API for the latest release. Its answer is kept in `~/Library/Caches/tickets-cli/update.json`.
 - The last ticket list is cached in `~/Library/Caches/tickets-cli/issues.json`, readable only by you, so the view opens instantly. `tickets logout` deletes it.
 - Pull request details come from `gh`, using its own sign-in.
 - Comment drafts are written to a private temporary file, which is deleted when the editor closes.
 - While the cmd+i pop-up is open, it checks whether cmd and I are held down, to close when you let go. It reads nothing else from the keyboard.
+
+## Releasing
+
+`./scripts/release.sh 1.2.0` sets the version, tags it, publishes the GitHub release that installed copies check for, and updates the Homebrew formula in [Kaboomtastic/homebrew-tap](https://github.com/Kaboomtastic/homebrew-tap).
 
 ## License
 

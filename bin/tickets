@@ -8,6 +8,7 @@
                    (run by the tickets_peek action in ~/.config/rex/init.lua)
   tickets login    save your Linear API key in the macOS Keychain
   tickets logout   remove the saved key
+  tickets shortcut add or update the cmd+i shortcut in your Rex config
 
 Keys in the live view:
   j k, arrows      move between tickets, or scroll an expanded one
@@ -46,7 +47,12 @@ import unicodedata
 import urllib.error
 import urllib.request
 
+VERSION = "1.0.0"
 API_URL = "https://api.linear.app/graphql"
+# Where new releases are announced. Set TICKETS_NO_UPDATE_CHECK=1 to never ask.
+RELEASES_URL = "https://api.github.com/repos/Kaboomtastic/rex-linear/releases/latest"
+UPDATE_CACHE = os.path.expanduser("~/Library/Caches/tickets-cli/update.json")
+UPDATE_EVERY = 24 * 60 * 60  # Seconds between checks for a new release.
 KEY_PAGE = "https://linear.app/settings/account/security"
 KEYCHAIN_SERVICE = "tickets-cli-linear"
 CACHE = os.path.expanduser("~/Library/Caches/tickets-cli/issues.json")
@@ -798,6 +804,132 @@ def render(issues, width, color, selected=None):
     return rows
 
 
+# --- Updates ----------------------------------------------------------------
+
+def version_tuple(text):
+    return tuple(int(part) for part in re.findall(r"\d+", text or "")[:3])
+
+
+def latest_release(network=True):
+    """Return the newest release's version, asking GitHub at most once a day."""
+    try:
+        with open(UPDATE_CACHE) as file:
+            cached = json.load(file)
+    except (OSError, ValueError):
+        cached = {}
+    if not network or time.time() - cached.get("checked", 0) < UPDATE_EVERY:
+        return cached.get("latest")
+    latest = cached.get("latest")
+    try:
+        request = urllib.request.Request(RELEASES_URL, headers={
+            "Accept": "application/vnd.github+json", "User-Agent": "rex-linear/" + VERSION})
+        with urllib.request.urlopen(request, timeout=10) as response:
+            latest = json.load(response).get("tag_name") or latest
+    except (OSError, ValueError):
+        pass  # Offline, or GitHub is busy: try again tomorrow.
+    try:
+        os.makedirs(os.path.dirname(UPDATE_CACHE), mode=0o700, exist_ok=True)
+        with open(UPDATE_CACHE, "w") as file:
+            json.dump({"checked": time.time(), "latest": latest}, file)
+    except OSError:
+        pass
+    return latest
+
+
+def update_notice(network=True):
+    """Say how to update if a newer release is out, or return an empty string."""
+    if os.environ.get("TICKETS_NO_UPDATE_CHECK"):
+        return ""
+    latest = latest_release(network)
+    if not latest or version_tuple(latest) <= version_tuple(VERSION):
+        return ""
+    if "/Cellar/" in os.path.realpath(__file__):
+        how = "brew upgrade rex-linear"
+    else:
+        how = "git pull in your rex-linear folder, then ./install.sh"
+    return "tickets %s is out (you have %s) · update: %s" % (
+        latest.lstrip("v"), VERSION, how)
+
+
+def command_path():
+    """The path to run this script by: a symlink that survives upgrades, if there is one."""
+    found = shutil.which("tickets")
+    if found and os.path.realpath(found) == os.path.realpath(__file__):
+        return found
+    return os.path.abspath(sys.argv[0])
+
+
+SHORTCUT_BEGIN = "-- rex-linear: begin"
+SHORTCUT_END = "-- rex-linear: end"
+SHORTCUT_LUA = """%(begin)s
+-- Added by `tickets shortcut`; run it again to update this block.
+-- Press cmd+i to open your Linear tickets in a floating pane, and press it again
+-- (or q) to close them. If macOS lets the script read the keyboard, holding
+-- cmd+i and letting go also closes them.
+local tickets_peek
+rex.action{
+  name  = "tickets_peek",
+  title = "Peek at Linear Tickets",
+  run   = function(ctx, args)
+    if tickets_peek then
+      local open = tickets_peek
+      tickets_peek = nil
+      local _, err = rex.session.close_layer(open)
+      if err == nil then return end
+      -- Already closed by letting go of the key, so open a new one.
+    end
+    local layer, err = rex.session.new_layer{
+      session_id = ctx.session_id,
+      bounds = { 0.15, 0.15, 0.7, 0.7 },
+      focus = false,
+      layout = rex.layout.block{
+        flavor = "com.superlogical.terminal.shell",
+        label = "Tickets",
+        options = { shell = "none", command = { %(command)s, "peek" } },
+      },
+    }
+    if err ~= nil then error(err, 0) end
+    tickets_peek = { session_id = ctx.session_id, layer_id = layer.layer_id }
+  end,
+}
+rex.bind("cmd+[KeyI]", "tickets_peek")
+%(end)s
+"""
+
+
+def shortcut():
+    config = os.environ.get("REX_CONFIG") or os.path.expanduser("~/.config/rex/init.lua")
+    path = command_path()
+    block = SHORTCUT_LUA % {
+        "begin": SHORTCUT_BEGIN, "end": SHORTCUT_END,
+        "command": '"%s"' % path.replace("\\", "\\\\").replace('"', '\\"')}
+    try:
+        with open(config) as file:
+            text = file.read()
+    except FileNotFoundError:
+        text = ""
+    pattern = re.compile(re.escape(SHORTCUT_BEGIN) + r".*?" + re.escape(SHORTCUT_END) + r"\n?", re.S)
+    if pattern.search(text):
+        updated = pattern.sub(lambda _: block, text, count=1)
+    elif "tickets_peek" in text:
+        raise TicketsError("%s already sets up tickets_peek without the rex-linear markers. "
+                           "Remove that and run tickets shortcut again" % config)
+    else:
+        updated = text + ("\n" if text and not text.endswith("\n") else "") + \
+            ("\n" if text else "") + block
+    if updated == text:
+        print("The cmd+i shortcut in %s is up to date." % config)
+        return
+    os.makedirs(os.path.dirname(config), exist_ok=True)
+    with open(config, "w") as file:
+        file.write(updated)
+    print("Saved the cmd+i shortcut in %s, running %s." % (config, path))
+    if shutil.which("rex"):
+        reloaded = subprocess.run(["rex", "config", "reload"], capture_output=True)
+        print("Reloaded the Rex config." if reloaded.returncode == 0 else
+              "Run rex config reload, or restart Rex, to use it.")
+
+
 # --- Commands ---------------------------------------------------------------
 
 def use_color():
@@ -807,6 +939,9 @@ def use_color():
 def show():
     width = shutil.get_terminal_size().columns if sys.stdout.isatty() else 200
     print("\n".join(line for line, _ in render(fetch(api_key()), width, use_color())))
+    notice = update_notice(network=False)
+    if notice:
+        print(paint("\n" + notice, "33", use_color()), file=sys.stderr)
 
 
 class Feed:
@@ -1405,6 +1540,13 @@ def live(interval, is_held=None, on_latch=None):
     stdin = sys.stdin.fileno()
     saved = termios.tcgetattr(stdin)
     feed, screen = Feed(), Screen()
+    screen.update_notice = ""
+
+    def check_for_update():
+        screen.update_notice = update_notice()
+        if screen.update_notice:
+            screen.version += 1
+    threading.Thread(target=check_for_update, daemon=True).start()
     if feed.issues is not None:
         screen.update(feed.issues)
     next_fetch, seen_version, drawn = 0, 0, None
@@ -1473,8 +1615,13 @@ def live(interval, is_held=None, on_latch=None):
                     updated = " · updated " + feed.updated if feed.updated else ""
                     footer = paint(fit(position + help_text + updated, width), "2", color)
                 # Overwrite in place: clearing the screen first would flicker.
+                # The line above the footer is kept free; it announces updates.
+                notice = ""
+                if screen.update_notice and size.lines > 3:
+                    notice = "\033[%d;1H%s" % (size.lines - 1, paint(
+                        fit(screen.update_notice, width), "33", color))
                 sys.stdout.write("\033[H" + "".join(line + "\033[K\r\n" for line in lines)
-                                 + "\033[J\033[%d;1H%s" % (size.lines, footer))
+                                 + "\033[J" + notice + "\033[%d;1H%s" % (size.lines, footer))
                 sys.stdout.flush()
 
             wait = 0.03 if is_held or pending_g else 0.2
@@ -1532,7 +1679,7 @@ def pane(interval):
     result = subprocess.run(
         ["rex", "split", "-b", block, "--split=right", "--ratio", "40",
          "--label", "Tickets", "--focus=false", "--",
-         os.path.realpath(__file__), "watch", "--interval", str(interval)],
+         command_path(), "watch", "--interval", str(interval)],
         stdout=subprocess.DEVNULL)
     if result.returncode:
         raise TicketsError("Rex could not open the pane")
@@ -1577,7 +1724,8 @@ def main():
         prog="tickets", description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", nargs="?", default="show", metavar="COMMAND",
-                        choices=["show", "watch", "pane", "peek", "login", "logout"])
+                        choices=["show", "watch", "pane", "peek", "login", "logout", "shortcut"])
+    parser.add_argument("--version", action="version", version="tickets " + VERSION)
     parser.add_argument("--interval", type=interval_seconds, default=60, metavar="SECONDS",
                         help="refresh interval for the live view (default 60)")
     args = parser.parse_args()
