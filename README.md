@@ -1,0 +1,69 @@
+# rex-linear
+
+`tickets` shows the Linear tickets assigned to you, grouped into In Progress, In Review and Todo, in a terminal view built for [Rex](https://www.superlogical.com/rex). From that view you can read a ticket, change its status, read its linked GitHub pull request with checks and comments, comment on either, and copy the ticket as a prompt for a coding agent.
+
+It's a single Python script with no dependencies beyond what macOS ships with.
+
+## Requirements
+
+- macOS, with the system `python3`
+- [Rex](https://www.superlogical.com/rex), for the side pane and the cmd+i pop-up
+- A Linear personal API key with write access, for changing statuses and commenting
+- Optional: the [GitHub CLI](https://cli.github.com) (`gh`), signed in, for the pull request view and PR comments
+- Optional: nvim, or any editor set in `$VISUAL` or `$EDITOR`, for writing comments
+
+## Install
+
+```sh
+git clone https://github.com/Kaboomtastic/rex-linear.git
+cd rex-linear
+./install.sh
+tickets login
+```
+
+`install.sh` copies `bin/tickets` to `~/.local/bin` and adds the cmd+i shortcut from `rex/tickets.lua` to your Rex config. Run it again after pulling changes.
+
+`tickets login` asks for a Linear API key (create one under Settings → Account → Security & access), checks it with Linear, and saves it in the macOS Keychain. You can set `LINEAR_API_KEY` instead.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `tickets` | Print your tickets once |
+| `tickets pane` | Open the live view in a Rex pane beside the current one |
+| `tickets watch` | Run the live view in the current terminal |
+| `tickets login` / `tickets logout` | Save or remove the Linear API key |
+
+In Rex, cmd+i opens the live view in a floating pane. Press it again, or `q`, to close it.
+
+## Keys in the live view
+
+| Key | In the list | In an open ticket | In a pull request |
+|---|---|---|---|
+| `j` `k`, arrows | Move | Scroll | Scroll |
+| `gg` `G`, `Ctrl-d` `Ctrl-u` | First, last, half a page | Same | Same |
+| Enter or `l` | Open the ticket | | |
+| Esc or `h` | | Back to the list | Back |
+| `g` | Open the linked PR | Open the linked PR | |
+| `u` | Change the status | Change the status | |
+| `y` | | Copy as a prompt | |
+| `/` | Comment on the ticket | Comment on the ticket | Comment on the PR |
+| `r` | Refresh | Refresh | Reload the PR |
+| `q` | Quit | Quit | Quit |
+
+- **`g`** opens the PR after a short pause, so `gg` still jumps to the top. With several linked PRs, you choose one first.
+- **`u`** lists the team's statuses. Enter saves the change in Linear; Esc cancels.
+- **`/`** opens your editor. Save and quit to preview the comment, then Enter posts it, `e` edits it again and Esc discards it. Quitting without saving cancels.
+- **`y`** copies the ticket's details, its branch, its linked PRs and its description, ready to paste into Claude Code or another agent.
+
+## Data and privacy
+
+- The API key lives in the macOS Keychain, under the service name `tickets-cli-linear`. It is only sent to Linear.
+- The last ticket list is cached in `~/Library/Caches/tickets-cli/issues.json`, readable only by you, so the view opens instantly. `tickets logout` deletes it.
+- Pull request details come from `gh`, using its own sign-in.
+- Comment drafts are written to a private temporary file, which is deleted when the editor closes.
+- While the cmd+i pop-up is open, it checks whether cmd and I are held down, to close when you let go. It reads nothing else from the keyboard.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

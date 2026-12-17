@@ -1,0 +1,1421 @@
+#!/usr/bin/python3
+"""Show the Linear tickets assigned to you: In Progress, In Review and Todo.
+
+  tickets          print your tickets once
+  tickets watch    live view (r: refresh, q: quit)
+  tickets pane     open the live view in a Rex pane beside this one
+  tickets peek     live view that closes when its shortcut key is released
+                   (run by the tickets_peek action in ~/.config/rex/init.lua)
+  tickets login    save your Linear API key in the macOS Keychain
+  tickets logout   remove the saved key
+
+Keys in the live view:
+  j k, arrows      move between tickets, or scroll an expanded one
+  gg G, ^d ^u      first, last, half a page down or up
+  enter or l       expand the ticket
+  esc or h         minimize it
+  u                change the status: j/k to choose, enter to confirm, esc to cancel
+  y                copy the open ticket as a prompt for a coding agent
+  g                show the linked pull request: status, checks and every comment
+                   (with several, choose one first; r reloads; esc goes back)
+  /                write a comment in $EDITOR (nvim by default): on the Linear
+                   ticket, or on the pull request in the PR view. Save and quit
+                   to preview it, then enter posts, e edits again, esc discards
+  r, q             refresh, quit
+"""
+import argparse
+import datetime
+import ctypes
+import getpass
+import json
+import shlex
+import os
+import re
+import select
+import shutil
+import subprocess
+import tempfile
+import sys
+import termios
+import threading
+import time
+import tty
+import unicodedata
+import urllib.error
+import urllib.request
+
+API_URL = "https://api.linear.app/graphql"
+KEY_PAGE = "https://linear.app/settings/account/security"
+KEYCHAIN_SERVICE = "tickets-cli-linear"
+CACHE = os.path.expanduser("~/Library/Caches/tickets-cli/issues.json")
+
+# The key that holds `tickets peek` open, as a macOS virtual key code. Keep it in
+# step with the rex.bind line for tickets_peek in ~/.config/rex/init.lua.
+PEEK_KEY_CODE = 34  # I
+
+# (status name in Linear, icon, ANSI colour), in display order.
+SECTIONS = [
+    ("In Progress", "◐", "33"),
+    ("In Review", "◕", "32"),
+    ("Todo", "○", "37"),
+]
+# Pull request status as Linear syncs it -> (label, ANSI colour)
+PR_STATUSES = {
+    "draft": ("draft", "2"),
+    "open": ("open", "32"),
+    "inReview": ("in review", "33"),
+    "approved": ("approved", "32;1"),
+    "merged": ("merged", "35"),
+    "closed": ("closed", "31"),
+}
+# What `tickets` asks gh for when it shows a pull request.
+PR_FIELDS = ",".join([
+    "number", "title", "url", "state", "isDraft", "mergeable", "mergeStateStatus",
+    "reviewDecision", "headRefName", "baseRefName", "additions", "deletions",
+    "changedFiles", "author", "reviewRequests", "statusCheckRollup", "comments", "reviews",
+])
+# Linear priority number -> (label, ANSI colour)
+PRIORITIES = {
+    1: ("urgent", "31;1"),
+    2: ("high", "33"),
+    3: ("medium", "34"),
+    4: ("low", "2"),
+}
+
+QUERY = """
+query($after: String) {
+  viewer {
+    assignedIssues(
+      first: 100, after: $after, orderBy: updatedAt,
+      filter: { state: { type: { in: ["unstarted", "started"] } } }
+    ) {
+      nodes {
+        id identifier title url priority dueDate description branchName
+        state { name } team { name } project { name }
+        labels(first: 10) { nodes { name } }
+        attachments(first: 20) { nodes { url title sourceType metadata } }
+      }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}
+"""
+
+STATES_QUERY = """
+query($id: String!) {
+  issue(id: $id) { team { states(first: 100) { nodes { id name type position } } } }
+}
+"""
+CREATE_COMMENT = """
+mutation($issue: String!, $body: String!) {
+  commentCreate(input: { issueId: $issue, body: $body }) { success }
+}
+"""
+UPDATE_STATE = """
+mutation($id: String!, $state: String!) {
+  issueUpdate(id: $id, input: { stateId: $state }) { success issue { state { name } } }
+}
+"""
+# Linear's status types in workflow order, and an icon for each.
+STATE_TYPES = {
+    "triage": "◇", "backlog": "◌", "unstarted": "○", "started": "◐",
+    "completed": "●", "canceled": "✕", "duplicate": "✕",
+}
+
+
+class TicketsError(Exception):
+    pass
+
+
+# --- Linear -----------------------------------------------------------------
+
+def keychain_key():
+    result = subprocess.run(
+        ["/usr/bin/security", "find-generic-password",
+         "-a", getpass.getuser(), "-s", KEYCHAIN_SERVICE, "-w"],
+        capture_output=True, text=True)
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def api_key():
+    key = os.environ.get("LINEAR_API_KEY") or keychain_key()
+    if not key:
+        raise TicketsError("No Linear API key saved. Run: tickets login")
+    return key
+
+
+def graphql(key, query, variables=None):
+    request = urllib.request.Request(
+        API_URL,
+        data=json.dumps({"query": query, "variables": variables or {}}).encode(),
+        headers={"Content-Type": "application/json", "Authorization": key})
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            body = json.load(response)
+    except urllib.error.HTTPError as error:
+        if error.code == 401:
+            raise TicketsError("Linear rejected the API key. Run: tickets login")
+        try:
+            body = json.load(error)
+        except ValueError:
+            raise TicketsError("Linear returned HTTP %d" % error.code)
+        if not body.get("errors"):
+            raise TicketsError("Linear returned HTTP %d" % error.code)
+    except (OSError, ValueError) as error:
+        raise TicketsError("Could not reach Linear: %s" % getattr(error, "reason", error))
+    if body.get("errors"):
+        raise TicketsError("Linear: %s" % body["errors"][0].get("message", "unknown error"))
+    return body["data"]
+
+
+def fetch(key):
+    issues, after = [], None
+    while True:
+        page = graphql(key, QUERY, {"after": after})["viewer"]["assignedIssues"]
+        issues += page["nodes"]
+        if not page["pageInfo"]["hasNextPage"]:
+            return issues
+        after = page["pageInfo"]["endCursor"]
+
+
+def save_cache(issues):
+    """Keep the last result so that the live view has something to show at once."""
+    try:
+        os.makedirs(os.path.dirname(CACHE), mode=0o700, exist_ok=True)
+        partial = "%s.%d" % (CACHE, os.getpid())
+        with open(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as file:
+            json.dump(issues, file)
+        os.replace(partial, CACHE)
+    except OSError:
+        pass
+
+
+def load_cache():
+    """Return (issues, time saved), or (None, "") if there is no usable cache."""
+    try:
+        with open(CACHE) as file:
+            saved = time.localtime(os.fstat(file.fileno()).st_mtime)
+            today = saved[:3] == time.localtime()[:3]
+            return json.load(file), time.strftime("%H:%M" if today else "%b %d %H:%M", saved)
+    except (OSError, ValueError):
+        return None, ""
+
+
+# --- Rendering --------------------------------------------------------------
+
+def normalise(status):
+    return re.sub(r"[\s_-]", "", status).lower()
+
+
+def char_width(char):
+    if unicodedata.combining(char):
+        return 0
+    return 2 if unicodedata.east_asian_width(char) in "WF" else 1
+
+
+def fit(text, width):
+    """Drop control characters and shorten text to a number of columns."""
+    text = "".join(c for c in text if unicodedata.category(c)[0] != "C")
+    if sum(map(char_width, text)) <= width:
+        return text
+    out, used = "", 0
+    for char in text:
+        used += char_width(char)
+        if used > width - 1:
+            break
+        out += char
+    return out.rstrip() + "…"
+
+
+def paint(text, code, color):
+    return "\033[%sm%s\033[0m" % (code, text) if color else text
+
+
+def link(text, url, color):
+    return "\033]8;;%s\033\\%s\033]8;;\033\\" % (url, text) if color else text
+
+
+def wrap(text, width, indent=""):
+    """Word-wrap text to a number of columns; indent goes before later lines."""
+    lines, line, used, empty = [], "", 0, True
+    for word in text.split(" "):
+        size = sum(map(char_width, word))
+        if not empty and used + 1 + size > width:
+            lines.append(line)
+            line, used, empty = indent, len(indent), True
+        if not empty:
+            line, used = line + " ", used + 1
+        for char in word:  # Only a word wider than the line breaks in here.
+            if used + char_width(char) > width:
+                lines.append(line)
+                line, used = indent, len(indent)
+            line, used = line + char, used + char_width(char)
+        empty = False
+    return lines + [line]
+
+
+def render_markdown(text, width, color):
+    lines, in_code = [], False
+    for raw in text.splitlines():
+        raw = "".join(c for c in raw.expandtabs(4) if unicodedata.category(c)[0] != "C")
+        if raw.strip().startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code:
+            lines += [paint(part, "36", color) for part in wrap("  " + raw, width, "  ")]
+            continue
+        raw = re.sub(r"!\[([^\]]*)\]\([^)]*\)",
+                     lambda m: "[image: %s]" % m[1] if m[1] else "[image]", raw)
+        raw = re.sub(r"(?<!\\)\[([^\]]+)\]\(<?([^)>]+)>?\)",
+                     lambda m: m[2] if m[1] == m[2] else "%s (%s)" % (m[1], m[2]), raw)
+        raw = re.sub(r"\*\*(.+?)\*\*", r"\1", raw)
+        raw = re.sub(r"\\([\\`*_{}\[\]()#+\-.!~>|<])", r"\1", raw).rstrip()
+        heading = re.match(r"#{1,6}\s+(.*)", raw)
+        bullet = re.match(r"(\s*)([-*+]|\d+[.)])\s+(\[[ xX]\]\s+)?(.*)", raw)
+        if heading:
+            lines += [paint(part, "1", color) for part in wrap(heading[1], width)]
+        elif bullet:
+            mark = bullet[2] if bullet[2][0].isdigit() else "•"
+            if bullet[3]:
+                mark = "☐" if bullet[3][1] == " " else "☑"
+            # Deep nesting must still leave room for text in a narrow pane.
+            first = bullet[1][:width // 3] + mark + " "
+            lines += wrap(first + bullet[4], width, " " * len(first))
+        else:
+            lines += wrap(raw, width)
+    return lines
+
+
+def linked_prs(issue):
+    """Return the pull requests linked to a ticket, as Linear syncs them."""
+    return [a for a in (issue.get("attachments") or {}).get("nodes", [])
+            if a.get("sourceType") in ("github", "gitlab")
+            and "number" in (a.get("metadata") or {}) and "status" in a["metadata"]]
+
+
+def review_summary(pr):
+    """Say who approved or asked for changes, and how many reviews are still awaited."""
+    latest = {}  # Each reviewer's latest decision; a later comment doesn't undo one.
+    reviews = pr.get("reviews") or []
+    for review in sorted(reviews, key=lambda r: r.get("submittedAt") or ""):
+        login = review.get("reviewerLogin") or "someone"
+        if review.get("state") in ("approved", "changes_requested"):
+            latest[login] = review["state"]
+        elif review.get("state") == "dismissed":
+            latest.pop(login, None)
+    parts = []
+    for state, words in (("changes_requested", "changes requested by"),
+                         ("approved", "approved by")):
+        logins = [login for login, decided in latest.items() if decided == state]
+        if logins:
+            parts.append("%s %s" % (words, ", ".join(logins)))
+    reviewed = {str(review.get("reviewerId")) for review in reviews}
+    waiting = [r for r in pr.get("reviewers") or [] if str(r) not in reviewed]
+    if waiting:
+        parts.append("waiting on %d reviewer%s" % (len(waiting), "" if len(waiting) == 1 else "s"))
+    return " · ".join(parts)
+
+
+def render_prs(issue, width, color):
+    lines = []
+    for attachment in linked_prs(issue):
+        pr = attachment["metadata"]
+        status = pr["status"]
+        label, code = PR_STATUSES.get(
+            status, (re.sub(r"(?<=[a-z])(?=[A-Z])", " ", str(status)).lower(), "0"))
+        name = fit("%s#%s" % (pr.get("repoName") or "PR", pr["number"]), width)
+        conflicts = pr.get("hasConflicts") and status not in ("merged", "closed")
+        state = paint(label, code, color) + (paint(" · conflicts", "31", color) if conflicts else "")
+        state_width = len(label) + (len(" · conflicts") if conflicts else 0)
+        name_link = link(paint(name, "36", color), attachment["url"], color)
+        if sum(map(char_width, name)) + 2 + state_width <= width:
+            lines.append(name_link + "  " + state)
+        else:  # Too narrow for one line.
+            lines += [name_link, "  " + state if state_width + 2 <= width else
+                      paint(fit(label, width), code, color)]
+        title = pr.get("title") or attachment.get("title")
+        if title:
+            lines.append("  " + fit(title, max(1, width - 2)))
+        summary = review_summary(pr)
+        if summary and status not in ("merged", "closed"):
+            lines += [paint(part, "2", color)
+                      for part in wrap("  " + fit(summary, 10000), width, "  ")]
+    return lines
+
+
+def ticket_prompt(issue):
+    """Write a ticket up as a prompt to paste into a coding agent such as Claude Code."""
+    def name_of(field):
+        return (issue.get(field) or {}).get("name")
+
+    labels = [label["name"] for label in (issue.get("labels") or {}).get("nodes", [])]
+    facts = [
+        ("Status", issue["state"]["name"]),
+        ("Priority", PRIORITIES.get(issue["priority"], ("", ""))[0]),
+        ("Due", issue.get("dueDate")),
+        ("Team", name_of("team")),
+        ("Project", name_of("project")),
+        ("Labels", ", ".join(labels)),
+    ]
+    # The branch of an open pull request is where the work is; otherwise offer
+    # the name Linear suggests for a new branch.
+    open_branches = [a["metadata"].get("branch") for a in linked_prs(issue)
+                     if a["metadata"]["status"] not in ("merged", "closed")]
+    if any(open_branches):
+        facts.append(("Branch", next(b for b in open_branches if b)))
+    elif issue.get("branchName"):
+        facts.append(("Suggested branch", issue["branchName"]))
+    parts = ["Work on Linear ticket %s: %s" % (issue["identifier"], issue["title"]),
+             issue["url"], ""]
+    parts += ["%s: %s" % fact for fact in facts if fact[1]]
+    prs = linked_prs(issue)
+    if prs:
+        parts += ["", "Linked pull requests:"]
+        for attachment in prs:
+            pr = attachment["metadata"]
+            notes = [PR_STATUSES.get(pr["status"], (str(pr["status"]), ""))[0]]
+            if pr.get("hasConflicts") and pr["status"] not in ("merged", "closed"):
+                notes.append("has conflicts")
+            review = review_summary(pr)
+            if review and pr["status"] not in ("merged", "closed"):
+                notes.append(review)
+            parts.append("- %s#%s, %s: %s" % (pr.get("repoName") or "PR", pr["number"],
+                                              "; ".join(notes), attachment["url"]))
+    parts += ["", "## Description", "",
+              (issue.get("description") or "").strip() or "(No description.)"]
+    return "\n".join(parts) + "\n"
+
+
+def copy_to_clipboard(text):
+    # pbcopy reads the bytes as the locale's encoding, which a pane started with no
+    # shell may leave unset; say UTF-8 so that non-ASCII text survives.
+    try:
+        result = subprocess.run(["pbcopy"], input=text.encode("utf-8"), capture_output=True,
+                                env=dict(os.environ, LANG="en_US.UTF-8", LC_ALL="en_US.UTF-8"))
+    except OSError:
+        raise TicketsError("Couldn't copy: pbcopy isn't available")
+    if result.returncode:
+        raise TicketsError("Couldn't copy to the clipboard")
+
+
+def find_gh():
+    # A pane started without a shell may not have Homebrew on its PATH.
+    for gh in (shutil.which("gh"), "/opt/homebrew/bin/gh", "/usr/local/bin/gh"):
+        if gh and os.access(gh, os.X_OK):
+            return gh
+    raise TicketsError("Showing pull requests needs the GitHub CLI: brew install gh")
+
+
+def fetch_pr(url):
+    """Fetch a pull request's status, checks and comments with the GitHub CLI."""
+    match = re.match(r"https://github\.com/([^/]+)/([^/]+)/pull/(\d+)", url)
+    if not match:
+        raise TicketsError("Only GitHub pull requests can be shown here")
+    gh = find_gh()
+    # Inline review comments aren't part of `gh pr view`, so fetch them alongside.
+    commands = [
+        [gh, "pr", "view", url, "--json", PR_FIELDS],
+        [gh, "api", "--paginate", "repos/%s/%s/pulls/%s/comments?per_page=100" % match.groups(),
+         "--jq", ".[] | {id, in_reply_to_id, user: .user.login, path, line, original_line,"
+                 " created_at, body}"],
+    ]
+    running = [subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+               for command in commands]
+    results = []
+    for process in running:
+        try:
+            out, err = process.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            for other in running:
+                other.kill()
+            raise TicketsError("GitHub took too long to answer")
+        results.append((process.returncode, out.decode("utf-8", "replace"),
+                        err.decode("utf-8", "replace")))
+    (code, out, err), (inline_code, inline_out, _) = results
+    if code:
+        message = next((line for line in err.splitlines() if line.strip()), "gh failed")
+        raise TicketsError("gh: " + message.strip())
+    data = json.loads(out)
+    data["inlineComments"] = None if inline_code else [
+        json.loads(line) for line in inline_out.splitlines() if line.strip()]
+    return data
+
+
+HTML_TAGS = ("details|summary|p|div|span|sub|sup|a|b|i|strong|em|code|pre|table|thead|"
+             "tbody|tr|td|th|ul|ol|li|h[1-6]|picture|source|hr|kbd|blockquote|center")
+
+
+def clean_html(text):
+    """Remove the HTML that bots put in GitHub comments, keeping the text and any code."""
+    pieces = re.split(r"(```.*?```|`[^`\n]*`)", text or "", flags=re.S)
+    # Odd pieces are code, which keeps its text exactly.
+    return re.sub(r"\n\s*\n(\s*\n)+", "\n\n", "".join(
+        piece if index % 2 else strip_tags(piece) for index, piece in enumerate(pieces))).strip()
+
+
+def strip_tags(text):
+    text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
+    text = re.sub(r"<br\s*/?>|</summary>|</p>|</div>", "\n", text, flags=re.I)
+    text = re.sub(r"<img\b[^>]*?\balt=\"([^\"]+)\"[^>]*>", r"[image: \1]", text, flags=re.I)
+    text = re.sub(r"<img\b[^>]*>", "[image]", text, flags=re.I)
+    return re.sub(r"</?(?:%s)\b[^>]*>" % HTML_TAGS, "", text, flags=re.I)
+
+
+def when(timestamp):
+    try:
+        moment = datetime.datetime.strptime(timestamp, "%Y-%m-%dT%H:%M:%SZ")
+    except (TypeError, ValueError):
+        return ""
+    local = moment.replace(tzinfo=datetime.timezone.utc).astimezone()
+    return local.strftime("%b %d %H:%M").replace(" 0", " ")
+
+
+def spaced(parts, width, color, separator=" · "):
+    """Join painted (text, colour) parts, starting a new line when one won't fit."""
+    lines, line, used = [], "", 0
+    for text, code in parts:
+        text = fit(text, width)
+        size = sum(map(char_width, text))
+        if used and used + len(separator) + size > width:
+            lines.append(line)
+            line, used = "", 0
+        if used:
+            line, used = line + paint(separator, "2", color), used + len(separator)
+        line, used = line + paint(text, code, color), used + size
+    return lines + ([line] if line else [])
+
+
+def indented(text, width, color, indent):
+    indent = min(indent, width // 3)
+    body = clean_html(text)
+    if not body:
+        return []
+    return [" " * indent + line for line in render_markdown(body, max(1, width - indent), color)]
+
+
+CHECK_KINDS = {  # GitHub check result -> (group, icon, colour, label)
+    "SUCCESS": ("passed", "✓", "32", ""),
+    "FAILURE": ("failed", "✗", "31", ""),
+    "ERROR": ("failed", "✗", "31", "error"),
+    "TIMED_OUT": ("failed", "✗", "31", "timed out"),
+    "STARTUP_FAILURE": ("failed", "✗", "31", "startup failure"),
+    "CANCELLED": ("failed", "✗", "31", "cancelled"),
+    "ACTION_REQUIRED": ("failed", "!", "31", "action required"),
+    "SKIPPED": ("skipped", "○", "2", "skipped"),
+    "NEUTRAL": ("skipped", "○", "2", "neutral"),
+    "STALE": ("skipped", "○", "2", "stale"),
+}
+
+
+def check_kind(check):
+    result = check.get("conclusion") or check.get("state")
+    if check.get("__typename") == "CheckRun" and check.get("status") != "COMPLETED":
+        result = None
+    return CHECK_KINDS.get(result or "", ("running", "●", "33", "running"))
+
+
+def render_checks(checks, width, color):
+    if not checks:
+        return [paint("  No checks", "2", color)]
+    order = ["failed", "running", "passed", "skipped"]
+    checks = sorted(checks, key=lambda c: order.index(check_kind(c)[0]))
+    lines = []
+    for check in checks:
+        group, icon, code, label = check_kind(check)
+        name = check.get("name") or check.get("context") or "check"
+        if check.get("workflowName"):
+            name = "%s / %s" % (check["workflowName"], name)
+        suffix = "  " + label if label and width >= 4 + len(label) + 12 else ""
+        name = fit(name, max(1, width - 4 - len(suffix)))
+        lines.append("  %s %s%s" % (
+            paint(icon, code, color),
+            link(name, check.get("detailsUrl") or check.get("targetUrl") or "", color)
+            if check.get("detailsUrl") or check.get("targetUrl") else name,
+            paint(suffix, "2", color)))
+    return lines
+
+
+def render_pr(data, width, color):
+    """Render a pull request: its status, its checks, then every comment in time order."""
+    repo = re.sub(r"^https://github\.com/[^/]+/([^/]+)/.*", r"\1", data["url"])
+    lines = [link(paint(fit("%s#%s" % (repo, data["number"]), width), "36;1", color),
+                  data["url"], color)]
+    lines += [paint(part, "1", color) for part in wrap(fit(data["title"], 10000), width)]
+
+    state, draft = data.get("state"), data.get("isDraft")
+    parts = [{"MERGED": ("merged", "35"), "CLOSED": ("closed", "31")}.get(
+        state, ("draft", "2") if draft else ("open", "32"))]
+    decision = {"APPROVED": ("approved", "32"), "CHANGES_REQUESTED": ("changes requested", "31"),
+                "REVIEW_REQUIRED": ("review required", "33")}.get(data.get("reviewDecision"))
+    if decision and state == "OPEN":
+        parts.append(decision)
+    if state == "OPEN":
+        if data.get("mergeable") == "CONFLICTING":
+            parts.append(("conflicts", "31"))
+        elif data.get("mergeStateStatus") == "BEHIND":
+            parts.append(("behind %s" % data.get("baseRefName"), "33"))
+        elif data.get("mergeStateStatus") == "CLEAN":
+            parts.append(("ready to merge", "32"))
+    lines += spaced(parts, width, color)
+    author = (data.get("author") or {}).get("login") or "Someone"
+    lines += [paint(part, "2", color) for part in wrap(fit(
+        "%s wants to merge %s into %s · +%s −%s in %s files" % (
+            author, data.get("headRefName"), data.get("baseRefName"), data.get("additions"),
+            data.get("deletions"), data.get("changedFiles")), 10000), width)]
+    requested = [r.get("login") or r.get("name") or r.get("slug") or "?"
+                 for r in data.get("reviewRequests") or []]
+    if requested and state == "OPEN":
+        lines += [paint(part, "33", color) for part in
+                  wrap(fit("Waiting on a review from " + ", ".join(requested), 10000), width)]
+
+    checks = data.get("statusCheckRollup") or []
+    counts = {}
+    for check in checks:
+        group = check_kind(check)[0]
+        counts[group] = counts.get(group, 0) + 1
+    summary = ", ".join("%d %s" % (counts[g], g) for g in ("failed", "running", "passed", "skipped")
+                        if g in counts)
+    lines += [""] + spaced([("Checks", "1")] + ([(summary, "2")] if summary else []),
+                           width, color, "  ")
+    lines += render_checks(checks, width, color)
+
+    # Every comment in time order: conversation comments, reviews, and inline threads.
+    items = []
+    for comment in data.get("comments") or []:
+        who = (comment.get("author") or {}).get("login") or "someone"
+        items.append((comment.get("createdAt") or "", spaced(
+            [(who, "1"), (when(comment.get("createdAt")), "2")], width, color)
+            + indented(comment.get("body"), width, color, 2)))
+    verbs = {"APPROVED": ("approved", "32"), "CHANGES_REQUESTED": ("requested changes", "31"),
+             "COMMENTED": ("reviewed", "2"), "DISMISSED": ("review dismissed", "2")}
+    for review in data.get("reviews") or []:
+        verb = verbs.get(review.get("state"))
+        if not verb or (review["state"] == "COMMENTED" and not clean_html(review.get("body"))):
+            continue  # An empty review only holds inline comments, shown below.
+        who = (review.get("author") or {}).get("login") or "someone"
+        items.append((review.get("submittedAt") or "", spaced(
+            [(who, "1"), (verb[0], verb[1]), (when(review.get("submittedAt")), "2")],
+            width, color) + indented(review.get("body"), width, color, 2)))
+    inline = data.get("inlineComments")
+    by_id = {c["id"]: c for c in inline or []}
+    replies = {}
+    for comment in inline or []:
+        if comment.get("in_reply_to_id") in by_id:
+            replies.setdefault(comment["in_reply_to_id"], []).append(comment)
+    for root in inline or []:
+        if root.get("in_reply_to_id") in by_id:
+            continue
+        line = root.get("line")
+        where = "%s:%s" % (root.get("path"), line or root.get("original_line") or "")
+        thread = spaced([((root.get("user") or "someone"), "1"),
+                         ("on " + where + ("" if line else " (outdated)"), "36"),
+                         (when(root.get("created_at")), "2")], width, color)
+        thread += indented(root.get("body"), width, color, 2)
+        for reply in sorted(replies.get(root["id"], []), key=lambda c: c.get("created_at") or ""):
+            thread += ["  " + part for part in spaced(
+                [("↳ " + (reply.get("user") or "someone"), "1"), (when(reply.get("created_at")), "2")],
+                max(1, width - 2), color)]
+            thread += indented(reply.get("body"), width, color, 4)
+        items.append((root.get("created_at") or "", thread))
+    items.sort(key=lambda item: item[0])
+
+    lines += [""] + spaced([("Comments", "1"), (str(len(items)), "2")], width, color, "  ")
+    if inline is None:
+        lines.append(paint(fit("  Couldn't load the inline review comments", width), "31", color))
+    if not items:
+        lines.append(paint("  No comments", "2", color))
+    for _, item in items:
+        lines += [""] + item
+    return lines
+
+
+def render_ticket(issue, width, color):
+    """Render one expanded ticket."""
+    def name_of(field):
+        return (issue.get(field) or {}).get("name")
+
+    labels = [label["name"] for label in (issue.get("labels") or {}).get("nodes", [])]
+    facts = [
+        ("Status", issue["state"]["name"]),
+        ("Priority", PRIORITIES.get(issue["priority"], ("", ""))[0]),
+        ("Due", issue.get("dueDate")),
+        ("Team", name_of("team")),
+        ("Project", name_of("project")),
+        ("Labels", ", ".join(labels)),
+    ]
+    lines = [link(paint(issue["identifier"], "36;1", color), issue["url"], color)]
+    lines += [paint(part, "1", color) for part in wrap(fit(issue["title"], 10000), width)]
+    lines.append("")
+    lines += [paint(name.ljust(10), "2", color) + fit(value, max(1, width - 10))
+              for name, value in facts if value]
+    lines.append("")
+    prs = render_prs(issue, width, color)
+    if prs:
+        lines += [paint(fit("Pull requests", width), "1", color)] + prs + [""]
+    if issue.get("description"):
+        lines += render_markdown(issue["description"], width, color)
+    else:
+        lines.append(paint(fit("No description", width), "2", color))
+    return lines
+
+
+def render(issues, width, color, selected=None):
+    """Render the list as (line, issue) pairs; issue is None on other lines."""
+    groups = {normalise(name): [] for name, _, _ in SECTIONS}
+    other = {}
+    for issue in issues:
+        status = issue["state"]["name"]
+        if normalise(status) in groups:
+            groups[normalise(status)].append(issue)
+        else:
+            other[status] = other.get(status, 0) + 1
+
+    id_width = max([len(i["identifier"]) for i in issues] or [0])
+    label_width = max(len(label) for label, _ in PRIORITIES.values())
+    title_width = max(10, width - id_width - label_width - 6)
+
+    rows = []
+    for name, icon, code in SECTIONS:
+        group = groups[normalise(name)]
+        # Stable sort: within a priority, most recently updated stays first.
+        group.sort(key=lambda i: i["priority"] or 99)
+        if rows:
+            rows.append(("", None))
+        rows.append((paint("%s %s" % (icon, name), code + ";1", color)
+                     + paint("  %d" % len(group), "2", color), None))
+        if not group:
+            rows.append((paint("  nothing here", "2", color), None))
+        for issue in group:
+            label, label_code = PRIORITIES.get(issue["priority"], ("", "0"))
+            identifier = issue["identifier"]
+            is_selected = identifier == selected
+            title = fit(issue["title"], title_width)
+            rows.append(("%s%s%s  %s  %s" % (
+                paint("❯ ", "35;1", color) if is_selected else "  ",
+                link(paint(identifier, "36", color), issue["url"], color),
+                " " * (id_width - len(identifier)),
+                paint(label.ljust(label_width), label_code, color),
+                paint(title, "1;7", color) if is_selected else title), issue))
+    if other:
+        summary = ", ".join("%d %s" % (n, s) for s, n in sorted(other.items()))
+        rows += [("", None),
+                 (paint(fit("Not shown: " + summary, width), "2", color), None)]
+    return rows
+
+
+# --- Commands ---------------------------------------------------------------
+
+def use_color():
+    return sys.stdout.isatty() and "NO_COLOR" not in os.environ
+
+
+def show():
+    width = shutil.get_terminal_size().columns if sys.stdout.isatty() else 200
+    print("\n".join(line for line, _ in render(fetch(api_key()), width, use_color())))
+
+
+class Feed:
+    """Fetches tickets in the background so that the live view never blocks."""
+
+    def __init__(self):
+        self.issues, self.updated = load_cache()
+        self.error = ""
+        self.version = 0
+        self.busy = False
+
+    def refresh(self):
+        if not self.busy:
+            self.busy = True
+            threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        try:
+            issues = fetch(api_key())
+            self.issues, self.updated, self.error = issues, time.strftime("%H:%M"), ""
+            save_cache(issues)
+        except TicketsError as failure:
+            self.error = str(failure)
+        finally:
+            self.version += 1
+            self.busy = False
+
+
+def shortcut_reader(code):
+    """Return a function that says whether ⌘ and a key are physically down right now.
+
+    Both are checked so that typing the letter alone never counts as the shortcut.
+    """
+    quartz = ctypes.CDLL(
+        "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
+    quartz.CGEventSourceKeyState.restype = ctypes.c_bool
+    quartz.CGEventSourceKeyState.argtypes = [ctypes.c_int32, ctypes.c_uint16]
+    quartz.CGEventSourceFlagsState.restype = ctypes.c_uint64
+    quartz.CGEventSourceFlagsState.argtypes = [ctypes.c_int32]
+    command_flag = 1 << 20
+    # 0 is the combined session state: the keyboard as the whole login session sees it.
+    return lambda: bool(quartz.CGEventSourceFlagsState(0) & command_flag) \
+        and quartz.CGEventSourceKeyState(0, code)
+
+
+KEYS = {
+    b"j": "down", b"\033[B": "down", b"\033OB": "down",
+    b"k": "up", b"\033[A": "up", b"\033OA": "up",
+    b"l": "expand", b"\r": "enter", b"\n": "enter", b"u": "status", b"y": "copy",
+    b"\033[C": "expand", b"\033OC": "expand",
+    b"h": "minimize", b"\033": "escape", b"/": "comment", b"e": "edit",
+    b"\033[D": "minimize", b"\033OD": "minimize",
+    b"\004": "half_down", b"\025": "half_up",
+    b"gg": "first", b"G": "last", b"r": "refresh", b"q": "quit",
+}
+
+
+def split_keys(data):
+    """Split terminal input into keys, keeping each escape sequence whole."""
+    return re.findall(rb"\033\[[0-?]*[ -/]*[@-~]|\033O.|\033|[^\033]", data, re.DOTALL)
+
+
+def load_states(issue):
+    """Return the statuses of a ticket's team, in workflow order."""
+    data = graphql(api_key(), STATES_QUERY, {"id": issue.get("id") or issue["identifier"]})
+    order = list(STATE_TYPES)
+    return sorted(data["issue"]["team"]["states"]["nodes"], key=lambda state: (
+        order.index(state["type"]) if state["type"] in order else len(order),
+        state["position"], state["name"]))
+
+
+def set_state(issue, state):
+    """Move a ticket to a status in Linear and return the status name Linear reports."""
+    try:
+        result = graphql(api_key(), UPDATE_STATE,
+                         {"id": issue.get("id") or issue["identifier"], "state": state["id"]})
+    except TicketsError as error:
+        if re.search(r"scope|permission|forbidden", str(error), re.I):
+            raise TicketsError("Your API key can't make changes. Run tickets login "
+                               "with a key that has write access")
+        raise
+    if not result["issueUpdate"]["success"]:
+        raise TicketsError("Linear didn't save the change")
+    return result["issueUpdate"]["issue"]["state"]["name"]
+
+
+def post_comment(target, body):
+    """Post a comment on a Linear ticket or a GitHub pull request."""
+    if target["kind"] == "linear":
+        issue = target["issue"]
+        try:
+            result = graphql(api_key(), CREATE_COMMENT,
+                             {"issue": issue.get("id") or issue["identifier"], "body": body})
+        except TicketsError as error:
+            if re.search(r"scope|permission|forbidden", str(error), re.I):
+                raise TicketsError("Your API key can't make changes. Run tickets login "
+                                   "with a key that has write access")
+            raise
+        if not result["commentCreate"]["success"]:
+            raise TicketsError("Linear didn't save the comment")
+        return
+    try:
+        result = subprocess.run([find_gh(), "pr", "comment", target["url"], "--body-file", "-"],
+                                input=body.encode("utf-8"), capture_output=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        raise TicketsError("GitHub took too long to answer")
+    if result.returncode:
+        message = next((line for line in result.stderr.decode("utf-8", "replace").splitlines()
+                        if line.strip()), "gh failed")
+        raise TicketsError("gh: " + message.strip())
+
+
+def edit_text(name, text):
+    """Let the person write text in their editor; return it, or None if they cancel."""
+    command = shlex.split(os.environ.get("VISUAL") or os.environ.get("EDITOR") or "")
+    if not command:
+        nvim = shutil.which("nvim") or "/opt/homebrew/bin/nvim"
+        command = [nvim if os.access(nvim, os.X_OK) else "vi"]
+    # The file name tells the editor it's markdown and shows what's being commented on.
+    folder = tempfile.mkdtemp(prefix="tickets-")
+    path = os.path.join(folder, re.sub(r"[^\w.#-]", "-", name) + "-comment.md")
+    try:
+        with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
+            file.write(text)
+        try:
+            finished = subprocess.run(command + [path]).returncode == 0
+        except OSError:
+            raise TicketsError("Couldn't start the editor %s" % command[0])
+        with open(path) as file:
+            written = file.read().strip()
+        return written if finished and written else None
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+class Picker:
+    """The status chooser for one ticket."""
+
+    def __init__(self, issue):
+        self.issue = issue
+        self.states = None  # Filled in once the team's statuses arrive.
+        self.cursor = 0
+        self.message, self.failed, self.saving = "Loading statuses…", False, False
+
+    def show(self, states):
+        self.states = states
+        names = [state["name"] for state in states]
+        current = self.issue["state"]["name"]
+        self.cursor = names.index(current) if current in names else 0
+        self.message = ""
+
+
+class Screen:
+    """What the live view shows: the list, one expanded ticket, or a status picker."""
+
+    def __init__(self):
+        self.order = []       # Tickets in display order.
+        self.selected = None  # Identifier of the ticket under the cursor.
+        self.expanded = None  # The ticket shown in full, if any.
+        self.picker = None
+        self.pr = None        # The pull request view, if open.
+        self.pr_choice = None # The chooser shown first when a ticket has several PRs.
+        self.compose = None   # A comment target the live loop should open the editor for.
+        self.draft = None     # A written comment waiting to be posted or discarded.
+        self.notice = ""      # Shown in the footer until the next key.
+        self.list_top = self.ticket_top = 0
+        self.room = 1
+        self.states = {}      # Team name -> its statuses, fetched once.
+        self.version = 0      # Goes up when background work changes what to show.
+        self.wants_refresh = False
+
+    def update(self, issues):
+        """Take new data, keeping the cursor on the same ticket if it is still there."""
+        old = [issue["identifier"] for issue in self.order]
+        self.order = [issue for _, issue in render(issues, 80, False) if issue]
+        new = [issue["identifier"] for issue in self.order]
+        if self.selected not in new:
+            index = old.index(self.selected) if self.selected in old else 0
+            self.selected = new[min(index, len(new) - 1)] if new else None
+        if self.expanded:
+            for issue in issues:
+                if issue["identifier"] == self.expanded["identifier"]:
+                    self.expanded = issue
+
+    def in_background(self, work):
+        def run():
+            try:
+                work()
+            finally:
+                self.version += 1
+        threading.Thread(target=run, daemon=True).start()
+
+    def press(self, action):
+        self.notice = ""
+        if self.draft:
+            return self.press_in_draft(action)
+        if action == "escape":
+            action = "minimize"
+        if action == "comment" and not self.picker:
+            return self.start_comment()
+        if self.pr:
+            return self.press_in_pr(action)
+        if self.pr_choice:
+            return self.press_in_pr_choice(action)
+        if self.picker:
+            return self.press_in_picker(action)
+        half = max(1, self.room // 2)
+        steps = {"down": 1, "up": -1, "half_down": half, "half_up": -half,
+                 "first": -10**6, "last": 10**6}
+        if action in steps:
+            if self.expanded:
+                self.ticket_top += steps[action]  # lines() keeps this in range.
+            elif self.order:
+                index = [i["identifier"] for i in self.order].index(self.selected)
+                index = min(max(index + steps[action], 0), len(self.order) - 1)
+                self.selected = self.order[index]["identifier"]
+        elif action in ("expand", "enter") and not self.expanded:
+            self.expanded = next(
+                (i for i in self.order if i["identifier"] == self.selected), None)
+            self.ticket_top = 0
+        elif action == "minimize":
+            self.expanded = None
+        elif action == "pr":
+            issue = self.expanded or next(
+                (i for i in self.order if i["identifier"] == self.selected), None)
+            if issue:
+                self.open_pr(issue)
+        elif action == "copy" and self.expanded:
+            try:
+                copy_to_clipboard(ticket_prompt(self.expanded))
+                self.notice = "Copied %s as a prompt" % self.expanded["identifier"]
+            except TicketsError as error:
+                self.notice = str(error)
+        elif action == "status":
+            issue = self.expanded or next(
+                (i for i in self.order if i["identifier"] == self.selected), None)
+            if issue:
+                self.open_picker(issue)
+
+    def start_comment(self):
+        """Pick what a new comment goes on: the open PR, or else the ticket."""
+        if self.pr:
+            if not self.pr["data"]:
+                return
+            data = self.pr["data"]
+            name = "%s#%s" % (re.sub(r"^https://github\.com/[^/]+/([^/]+)/.*", r"\1", data["url"]),
+                              data["number"])
+            self.compose = {"kind": "github", "url": data["url"], "name": name, "text": ""}
+            return
+        issue = self.expanded or next(
+            (i for i in self.order if i["identifier"] == self.selected), None)
+        if issue:
+            self.compose = {"kind": "linear", "issue": issue,
+                            "name": issue["identifier"], "text": ""}
+
+    def written(self, target, text):
+        """Take what came back from the editor."""
+        if text is None:
+            self.notice = "Comment discarded"
+            self.draft = None
+            return
+        target["text"] = text
+        self.draft = dict(target, top=0, posting=False, error="")
+
+    def press_in_draft(self, action):
+        draft = self.draft
+        if draft["posting"]:
+            return
+        half = max(1, self.room // 2)
+        steps = {"down": 1, "up": -1, "half_down": half, "half_up": -half,
+                 "first": -10**6, "last": 10**6}
+        if action == "escape":
+            self.draft = None
+            self.notice = "Comment discarded"
+        elif action == "edit":
+            self.compose = dict(draft)
+            self.draft = None
+        elif action in steps:
+            draft["top"] += steps[action]
+        elif action == "enter":
+            draft["posting"], draft["error"] = True, ""
+
+            def work():
+                try:
+                    post_comment(draft, draft["text"])
+                    if self.draft is draft:
+                        self.draft = None
+                    where = "the pull request" if draft["kind"] == "github" else "Linear"
+                    self.notice = "Commented on %s in %s" % (draft["name"], where)
+                    if draft["kind"] == "github" and self.pr:
+                        self.load_pr()  # Show the new comment.
+                except TicketsError as error:
+                    draft["error"], draft["posting"] = str(error), False
+            self.in_background(work)
+
+    def open_pr(self, issue):
+        # Open pull requests first; sorted() keeps Linear's order otherwise.
+        prs = sorted(linked_prs(issue),
+                     key=lambda a: a["metadata"]["status"] in ("merged", "closed"))
+        if not prs:
+            self.notice = "%s has no linked pull request" % issue["identifier"]
+        elif len(prs) == 1:
+            self.show_pr(prs[0])
+        else:
+            self.pr_choice = {"issue": issue, "prs": prs, "cursor": 0}
+
+    def show_pr(self, attachment):
+        self.pr = {"pr": attachment, "data": None, "error": "", "top": 0, "loading": False}
+        self.load_pr()
+
+    def load_pr(self):
+        view = self.pr
+        if not view or view["loading"]:
+            return
+        view["loading"] = True
+
+        def work():
+            try:
+                view["data"], view["error"] = fetch_pr(view["pr"]["url"]), ""
+            except TicketsError as error:
+                view["error"] = str(error)
+            finally:
+                view["loading"] = False
+        self.in_background(work)
+
+    def press_in_pr(self, action):
+        view = self.pr
+        half = max(1, self.room // 2)
+        steps = {"down": 1, "up": -1, "half_down": half, "half_up": -half,
+                 "first": -10**6, "last": 10**6}
+        if action == "minimize":
+            self.pr = None  # Back to the chooser if there was one, else the ticket.
+        elif action in steps:
+            view["top"] += steps[action]  # lines() keeps this in range.
+        elif action == "refresh":
+            self.load_pr()
+
+    def press_in_pr_choice(self, action):
+        choice = self.pr_choice
+        if action == "minimize":
+            self.pr_choice = None
+        elif action in ("down", "up", "first", "last", "half_down", "half_up"):
+            step = {"down": 1, "up": -1, "first": -10**6, "last": 10**6,
+                    "half_down": max(1, self.room // 2), "half_up": -max(1, self.room // 2)}[action]
+            choice["cursor"] = min(max(choice["cursor"] + step, 0), len(choice["prs"]) - 1)
+        elif action in ("enter", "expand", "pr"):
+            self.show_pr(choice["prs"][choice["cursor"]])
+
+    def pr_choice_lines(self, width, color):
+        choice = self.pr_choice
+        names = ["%s#%s" % (a["metadata"].get("repoName") or "PR", a["metadata"]["number"])
+                 for a in choice["prs"]]
+        name_width = min(max(map(len, names)), max(1, width // 3))
+        lines = spaced([("Pull requests for %s" % choice["issue"]["identifier"], "1")],
+                       width, color) + [""]
+        for index, attachment in enumerate(choice["prs"]):
+            pr = attachment["metadata"]
+            chosen = index == choice["cursor"]
+            status = pr["status"]
+            label, code = PR_STATUSES.get(
+                status, (re.sub(r"(?<=[a-z])(?=[A-Z])", " ", str(status)).lower(), "0"))
+            name = fit(names[index], name_width)
+            title = fit(pr.get("title") or attachment.get("title") or "",
+                        max(1, width - name_width - len(label) - 6))
+            lines.append("%s%s%s  %s  %s" % (
+                paint("❯ ", "35;1", color) if chosen else "  ",
+                link(paint(name, "36", color), attachment["url"], color),
+                " " * (name_width - len(name)), paint(label, code, color),
+                paint(title, "1;7", color) if chosen else title))
+        return lines
+
+    def open_picker(self, issue):
+        picker = self.picker = Picker(issue)
+        team = (issue.get("team") or {}).get("name")
+        if team in self.states:
+            picker.show(self.states[team])
+            return
+
+        def work():
+            try:
+                states = self.states[team] = load_states(issue)
+                picker.show(states)
+            except TicketsError as error:
+                picker.message, picker.failed = str(error), True
+        self.in_background(work)
+
+    def press_in_picker(self, action):
+        picker = self.picker
+        if picker.saving:
+            return
+        if action == "minimize":
+            self.picker = None
+        elif picker.states is None:
+            return
+        elif action in ("down", "up", "half_down", "half_up", "first", "last"):
+            half = max(1, self.room // 2)
+            step = {"down": 1, "up": -1, "half_down": half, "half_up": -half,
+                    "first": -10**6, "last": 10**6}[action]
+            picker.cursor = min(max(picker.cursor + step, 0), len(picker.states) - 1)
+        elif action == "enter":
+            state = picker.states[picker.cursor]
+            if state["name"] == picker.issue["state"]["name"]:
+                self.picker = None
+                return
+            picker.message, picker.failed, picker.saving = "Saving…", False, True
+
+            def work():
+                try:
+                    name = set_state(picker.issue, state)
+                    picker.issue["state"] = {"name": name}
+                    self.notice = "%s moved to %s" % (picker.issue["identifier"], name)
+                    if self.picker is picker:
+                        self.picker = None
+                    self.wants_refresh = True
+                except TicketsError as error:
+                    picker.message, picker.failed, picker.saving = str(error), True, False
+            self.in_background(work)
+
+    def footer(self, held):
+        """Return the footer's help text and whether it reports a failure."""
+        if held:
+            return "release to close", False
+        if self.draft:
+            if self.draft["posting"]:
+                return "Posting…", False
+            if self.draft["error"]:
+                return self.draft["error"] + " · enter retry · e edit · esc discard", True
+            return "enter post · e edit · esc discard", False
+        if self.notice and not (self.pr and self.pr["error"]):
+            return self.notice, False
+        if self.pr:
+            view = self.pr
+            if view["error"]:
+                return view["error"], True
+            text = "j/k scroll · / comment · r reload · esc back"
+            return ("Reloading… · " if view["loading"] and view["data"] else "") + text, False
+        if self.pr_choice:
+            return "j/k choose · enter open · esc back", False
+        if self.picker:
+            if self.picker.message:
+                return self.picker.message, self.picker.failed
+            return "j/k choose · enter confirm · esc cancel", False
+        if self.notice:
+            return self.notice, False
+        if self.expanded:
+            return "j/k scroll · g PR · / comment · u status · y copy prompt · esc minimize", False
+        return "j/k move · enter expand · g PR · / comment · u status · r refresh · q quit", False
+
+    def picker_lines(self, width, color):
+        picker = self.picker
+        lines = [fit("Move %s to:" % picker.issue["identifier"], width), ""]
+        for index, state in enumerate(picker.states or []):
+            chosen = index == picker.cursor
+            current = state["name"] == picker.issue["state"]["name"]
+            name = fit(state["name"], max(1, width - 15))
+            lines.append("%s%s %s%s" % (
+                paint("❯ ", "35;1", color) if chosen else "  ",
+                STATE_TYPES.get(state["type"], "?"),
+                paint(name, "1;7", color) if chosen else name,
+                paint("  current", "2", color) if current else ""))
+        return lines
+
+    def lines(self, issues, width, room, color):
+        """Return the visible lines and a scroll position such as 40%."""
+        self.room = room
+        if self.draft:
+            draft = self.draft
+            where = "pull request" if draft["kind"] == "github" else "Linear ticket"
+            lines = spaced([("Post this comment on %s %s?" % (where, draft["name"]), "1")],
+                           width, color) + [""] + render_markdown(draft["text"], width, color)
+            top = draft["top"] = min(max(draft["top"], 0), max(0, len(lines) - room))
+        elif self.pr:
+            view = self.pr
+            if view["data"]:
+                lines = render_pr(view["data"], width, color)
+            else:
+                name = view["pr"]["metadata"]
+                lines = [fit("Loading %s#%s…" % (name.get("repoName") or "PR", name["number"]), width)
+                         if not view["error"] else ""]
+            top = view["top"] = min(max(view["top"], 0), max(0, len(lines) - room))
+        elif self.pr_choice:
+            lines = self.pr_choice_lines(width, color)
+            cursor_line = self.pr_choice["cursor"] + 2
+            top = min(max(0, cursor_line - room + 1), max(0, len(lines) - room))
+        elif self.picker:
+            lines = self.picker_lines(width, color)
+            cursor_line = self.picker.cursor + 2
+            top = min(max(0, cursor_line - room + 1), max(0, len(lines) - room))
+        elif self.expanded:
+            lines = render_ticket(self.expanded, width, color)
+            top = self.ticket_top = min(max(self.ticket_top, 0), max(0, len(lines) - room))
+        else:
+            rows = render(issues, width, color, self.selected)
+            lines = [line for line, _ in rows]
+            top = self.list_top
+            for index, (_, issue) in enumerate(rows):
+                if issue and issue["identifier"] == self.selected:
+                    # Show the section heading too when its first ticket is selected.
+                    start = index - 1 if rows[index - 1][1] is None else index
+                    top = max(min(top, start), index - room + 1)
+            top = self.list_top = min(max(top, 0), max(0, len(lines) - room))
+        hidden = len(lines) - room
+        return lines[top:top + room], "%d%% · " % (100 * top // hidden) if hidden > 0 else ""
+
+
+G_TIMEOUT = 0.35  # Seconds to wait for a second g, as Vim's timeoutlen does.
+
+
+def live(interval, is_held=None, on_latch=None):
+    """Run the live view until q, or until is_held turns from true to false.
+
+    on_latch is called if the key is already up at launch, so the view stays open.
+    """
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise TicketsError("the live view needs a terminal")
+    color = use_color()
+    stdin = sys.stdin.fileno()
+    saved = termios.tcgetattr(stdin)
+    feed, screen = Feed(), Screen()
+    if feed.issues is not None:
+        screen.update(feed.issues)
+    next_fetch, seen_version, drawn = 0, 0, None
+    was_held, held = False, False
+    pending_g = None  # When a lone g was pressed: gg goes to the top, g alone opens the PR.
+    if is_held and not is_held() and on_latch:
+        on_latch()
+    try:
+        tty.setcbreak(stdin)
+        sys.stdout.write("\033[?1049h\033[?25l")
+        while True:
+            if is_held:
+                held = is_held()
+                if was_held and not held:
+                    return
+                was_held = held
+
+            if time.monotonic() >= next_fetch:
+                feed.refresh()
+                screen.load_pr()  # Keeps an open PR's checks current.
+                next_fetch = time.monotonic() + interval
+            if screen.compose:
+                target, screen.compose = screen.compose, None
+                termios.tcsetattr(stdin, termios.TCSADRAIN, saved)
+                sys.stdout.write("\033[?25h\033[?1049l")
+                sys.stdout.flush()
+                try:
+                    screen.written(target, edit_text(target["name"], target["text"]))
+                except TicketsError as error:
+                    screen.notice = str(error)
+                finally:
+                    tty.setcbreak(stdin)
+                    sys.stdout.write("\033[?1049h\033[?25l")
+                    drawn = None
+            if pending_g and time.monotonic() - pending_g > G_TIMEOUT:
+                pending_g = None
+                screen.press("pr")
+                drawn = None
+            if screen.wants_refresh:
+                screen.wants_refresh = False
+                next_fetch = 0
+            if feed.version != seen_version:
+                seen_version = feed.version
+                if feed.issues is not None:
+                    screen.update(feed.issues)
+                drawn = None
+
+            size = shutil.get_terminal_size()
+            if (size, held, screen.version) != drawn:
+                drawn = (size, held, screen.version)
+                # The last column stays empty so that no line ever wraps.
+                width = max(1, size.columns - 1)
+                position = ""
+                if feed.issues is not None:
+                    lines, position = screen.lines(
+                        feed.issues, width, max(1, size.lines - 2), color)
+                else:
+                    lines = [] if feed.error else ["Loading tickets…"]
+                help_text, failed = screen.footer(held)
+                if failed:
+                    footer = paint(fit(help_text, width), "31", color)
+                elif feed.error and not screen.picker:
+                    footer = paint(fit(feed.error, width), "31", color)
+                else:
+                    updated = " · updated " + feed.updated if feed.updated else ""
+                    footer = paint(fit(position + help_text + updated, width), "2", color)
+                # Overwrite in place: clearing the screen first would flicker.
+                sys.stdout.write("\033[H" + "".join(line + "\033[K\r\n" for line in lines)
+                                 + "\033[J\033[%d;1H%s" % (size.lines, footer))
+                sys.stdout.flush()
+
+            wait = 0.03 if is_held or pending_g else 0.2
+            if select.select([stdin], [], [], wait)[0]:
+                data = os.read(stdin, 1024)
+                if not data:
+                    return
+                for key in split_keys(data):
+                    if key == b"g":
+                        if pending_g:
+                            pending_g, actions = None, ["first"]
+                        else:
+                            pending_g, actions = time.monotonic(), []
+                    elif pending_g:  # Another key ended a lone g.
+                        pending_g, actions = None, ["pr", KEYS.get(key)]
+                    else:
+                        actions = [KEYS.get(key)]
+                    for action in actions:
+                        if action == "quit" and not screen.draft:  # q never drops a draft.
+                            return
+                        if action == "quit":
+                            continue
+                        if action == "refresh" and not screen.pr and not screen.draft:
+                            next_fetch = 0
+                        elif action:
+                            screen.press(action)
+                            drawn = None
+    finally:
+        termios.tcsetattr(stdin, termios.TCSADRAIN, saved)
+        sys.stdout.write("\033[?25h\033[?1049l")
+        sys.stdout.flush()
+
+
+def watch(interval):
+    api_key()  # Fail before taking over the screen.
+    live(interval)
+
+
+def focus_own_pane():
+    if os.environ.get("REX_BLOCK") and shutil.which("rex"):
+        subprocess.run(["rex", "focus", os.environ["REX_BLOCK"]], capture_output=True)
+
+
+def peek(interval):
+    # If the key was already up at launch (a quick tap), the view takes focus and
+    # stays open until q or the next press of the shortcut.
+    live(interval, shortcut_reader(PEEK_KEY_CODE), focus_own_pane)
+
+
+def pane(interval):
+    block = os.environ.get("REX_BLOCK")
+    if not block or not shutil.which("rex"):
+        raise TicketsError("Not inside a Rex terminal")
+    api_key()  # Fail here rather than in a pane that closes at once.
+    result = subprocess.run(
+        ["rex", "split", "-b", block, "--split=right", "--ratio", "40",
+         "--label", "Tickets", "--focus=false", "--",
+         os.path.realpath(__file__), "watch", "--interval", str(interval)],
+        stdout=subprocess.DEVNULL)
+    if result.returncode:
+        raise TicketsError("Rex could not open the pane")
+
+
+def login():
+    print("Create a personal API key with write access, which changing statuses and\n"
+          "commenting need:\n  " + KEY_PAGE)
+    key = getpass.getpass("Paste the key (hidden): ").strip()
+    if not re.fullmatch(r"lin_api_[A-Za-z0-9]+", key):
+        raise TicketsError("That is not a Linear API key; they start with lin_api_")
+    name = graphql(key, "{ viewer { name } }")["viewer"]["name"]
+    # Passed on stdin so that the key never shows up in the process list.
+    subprocess.run(
+        ["/usr/bin/security", "-i"], text=True, capture_output=True,
+        input='add-generic-password -U -a "%s" -s "%s" -w "%s"\n'
+              % (getpass.getuser(), KEYCHAIN_SERVICE, key))
+    if keychain_key() != key:
+        raise TicketsError("Could not save the key in the Keychain")
+    print("Signed in as %s. Run: tickets" % name)
+
+
+def logout():
+    result = subprocess.run(
+        ["/usr/bin/security", "delete-generic-password",
+         "-a", getpass.getuser(), "-s", KEYCHAIN_SERVICE],
+        capture_output=True)
+    if os.path.exists(CACHE):
+        os.remove(CACHE)
+    print("Key removed." if result.returncode == 0 else "No saved key.")
+
+
+def interval_seconds(text):
+    value = int(text)
+    if value < 10:
+        raise argparse.ArgumentTypeError("must be at least 10")
+    return value
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="tickets", description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("command", nargs="?", default="show", metavar="COMMAND",
+                        choices=["show", "watch", "pane", "peek", "login", "logout"])
+    parser.add_argument("--interval", type=interval_seconds, default=60, metavar="SECONDS",
+                        help="refresh interval for the live view (default 60)")
+    args = parser.parse_args()
+    try:
+        if args.command in ("watch", "pane", "peek"):
+            globals()[args.command](args.interval)
+        else:
+            globals()[args.command]()
+    except TicketsError as error:
+        sys.exit("tickets: %s" % error)
+    except (KeyboardInterrupt, EOFError):
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()
