@@ -18,6 +18,8 @@ Keys in the live view:
   y                copy the open ticket as a prompt for a coding agent
   g                show the linked pull request: status, checks and every comment
                    (with several, choose one first; r reloads; esc goes back)
+  n N              in a pull request, select the next or previous comment
+  ?                reply to the selected comment, in its thread or by quoting it
   /                write a comment in $EDITOR (nvim by default): on the Linear
                    ticket, or on the pull request in the PR view. Save and quit
                    to preview it, then enter posts, e edits again, esc discards
@@ -417,7 +419,7 @@ def fetch_pr(url):
         [gh, "pr", "view", url, "--json", PR_FIELDS],
         [gh, "api", "--paginate", "repos/%s/%s/pulls/%s/comments?per_page=100" % match.groups(),
          "--jq", ".[] | {id, in_reply_to_id, user: .user.login, path, line, original_line,"
-                 " created_at, body}"],
+                 " start_line, original_start_line, diff_hunk, created_at, body}"],
     ]
     running = [subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                for command in commands]
@@ -535,6 +537,84 @@ def render_checks(checks, width, color):
     return lines
 
 
+COMMENT_BAR = "▌ "   # Marks the selected comment in the pull request view.
+DIFF_CONTEXT = 4     # Lines of code shown above a one-line comment.
+DIFF_MOST = 10       # Most lines shown for a comment on a range of lines.
+
+
+def render_hunk(comment, width, color):
+    """Show the code an inline comment is on: the end of its diff hunk, with line numbers."""
+    hunk = (comment.get("diff_hunk") or "").splitlines()
+    if not hunk:
+        return []
+    start = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)", hunk[0])
+    old, new = (int(start[1]), int(start[2])) if start else (0, 0)
+    rows = []  # (line number, sign, code)
+    for line in hunk[1:] if start else hunk:
+        sign, code = (line[:1], line[1:]) if line[:1] in "+- " and line else (" ", line)
+        if line.startswith("\\"):
+            continue  # "\ No newline at end of file"
+        if sign == "-":
+            rows.append((old, sign, code))
+            old += 1
+        else:
+            rows.append((new, sign, code))
+            old, new = old + (sign == " "), new + 1
+    # The hunk ends at the commented line; a range comment starts at start_line.
+    first, last = comment.get("original_start_line"), comment.get("original_line")
+    shown = min(DIFF_MOST, last - first + 1) if first and last and last >= first else DIFF_CONTEXT
+    rows = rows[-shown:]
+    gutter = max(len(str(number)) for number, _, _ in rows)
+    lines = []
+    for number, sign, code in rows:
+        code = fit(code.expandtabs(4), max(1, width - gutter - 5))
+        text = "%s %s %s" % (str(number).rjust(gutter), sign, code)
+        lines.append("  " + paint(text, {"+": "32", "-": "31"}.get(sign, "2"), color))
+    return lines
+
+
+REVIEWER_KINDS = {  # Where a reviewer stands -> (icon, colour, label), most pressing first.
+    "CHANGES_REQUESTED": ("✗", "31", "changes requested"),
+    "REQUESTED": ("●", "33", "review requested"),
+    "APPROVED": ("✓", "32", "approved"),
+    "COMMENTED": ("○", "2", "commented"),
+}
+
+
+def render_reviewers(data, width, color):
+    """List each reviewer with where they stand, as GitHub counts it."""
+    author = (data.get("author") or {}).get("login")
+    standing = {}
+    for review in sorted(data.get("reviews") or [], key=lambda r: r.get("submittedAt") or ""):
+        who = (review.get("author") or {}).get("login")
+        if not who or who == author:
+            continue  # The author's own replies show up as reviews too.
+        state = review.get("state")
+        if state in ("APPROVED", "CHANGES_REQUESTED"):
+            standing[who] = state
+        elif state == "DISMISSED" or who not in standing:
+            # A dismissed decision no longer counts; a later comment doesn't undo one.
+            standing[who] = "COMMENTED"
+    if data.get("state") == "OPEN":
+        for request in data.get("reviewRequests") or []:
+            who = request.get("login") or request.get("name") or request.get("slug")
+            if who:
+                # Asked again after reviewing: GitHub waits on them again.
+                standing[who if request.get("login") else who + " (team)"] = "REQUESTED"
+    order = list(REVIEWER_KINDS)
+    people = sorted(standing, key=lambda who: (order.index(standing[who]), who.lower()))
+    # Leave at least as much room for the label as for the name.
+    name_width = min(max([len(who) for who in people] or [0]), max(1, (width - 6) // 2))
+    lines = []
+    for who in people:
+        icon, code, label = REVIEWER_KINDS[standing[who]]
+        name = fit(who, name_width)
+        lines.append("  %s %s%s  %s" % (paint(icon, code, color), name,
+                                        " " * (name_width - len(name)),
+                                        paint(fit(label, max(1, width - name_width - 6)), code, color)))
+    return lines
+
+
 def render_pr(data, width, color):
     """Render a pull request: its status, its checks, then every comment in time order."""
     repo = re.sub(r"^https://github\.com/[^/]+/([^/]+)/.*", r"\1", data["url"])
@@ -562,11 +642,9 @@ def render_pr(data, width, color):
         "%s wants to merge %s into %s · +%s −%s in %s files" % (
             author, data.get("headRefName"), data.get("baseRefName"), data.get("additions"),
             data.get("deletions"), data.get("changedFiles")), 10000), width)]
-    requested = [r.get("login") or r.get("name") or r.get("slug") or "?"
-                 for r in data.get("reviewRequests") or []]
-    if requested and state == "OPEN":
-        lines += [paint(part, "33", color) for part in
-                  wrap(fit("Waiting on a review from " + ", ".join(requested), 10000), width)]
+    reviewers = render_reviewers(data, width, color)
+    if reviewers:
+        lines += ["", paint(fit("Reviewers", width), "1", color)] + reviewers
 
     checks = data.get("statusCheckRollup") or []
     counts = {}
@@ -580,12 +658,15 @@ def render_pr(data, width, color):
     lines += render_checks(checks, width, color)
 
     # Every comment in time order: conversation comments, reviews, and inline threads.
+    # Each item is (time, [(comment's lines, how to reply to it), ...]): a thread holds a
+    # root and its replies.
     items = []
     for comment in data.get("comments") or []:
         who = (comment.get("author") or {}).get("login") or "someone"
-        items.append((comment.get("createdAt") or "", spaced(
+        items.append((comment.get("createdAt") or "", [(spaced(
             [(who, "1"), (when(comment.get("createdAt")), "2")], width, color)
-            + indented(comment.get("body"), width, color, 2)))
+            + indented(comment.get("body"), width, color, 2),
+            {"kind": "quote", "who": who, "body": comment.get("body")})]))
     verbs = {"APPROVED": ("approved", "32"), "CHANGES_REQUESTED": ("requested changes", "31"),
              "COMMENTED": ("reviewed", "2"), "DISMISSED": ("review dismissed", "2")}
     for review in data.get("reviews") or []:
@@ -593,9 +674,10 @@ def render_pr(data, width, color):
         if not verb or (review["state"] == "COMMENTED" and not clean_html(review.get("body"))):
             continue  # An empty review only holds inline comments, shown below.
         who = (review.get("author") or {}).get("login") or "someone"
-        items.append((review.get("submittedAt") or "", spaced(
+        items.append((review.get("submittedAt") or "", [(spaced(
             [(who, "1"), (verb[0], verb[1]), (when(review.get("submittedAt")), "2")],
-            width, color) + indented(review.get("body"), width, color, 2)))
+            width, color) + indented(review.get("body"), width, color, 2),
+            {"kind": "quote", "who": who, "body": review.get("body")})]))
     inline = data.get("inlineComments")
     by_id = {c["id"]: c for c in inline or []}
     replies = {}
@@ -606,27 +688,40 @@ def render_pr(data, width, color):
         if root.get("in_reply_to_id") in by_id:
             continue
         line = root.get("line")
-        where = "%s:%s" % (root.get("path"), line or root.get("original_line") or "")
+        # The code shown below is from the reviewed version, so number it the same way.
+        where = "%s:%s" % (root.get("path"), root.get("original_line") or line or "")
         thread = spaced([((root.get("user") or "someone"), "1"),
                          ("on " + where + ("" if line else " (outdated)"), "36"),
                          (when(root.get("created_at")), "2")], width, color)
+        thread += render_hunk(root, width, color)
         thread += indented(root.get("body"), width, color, 2)
+        # GitHub threads replies under the first comment, whichever one is answered.
+        thread = [(thread, {"kind": "thread", "id": root["id"], "where": where,
+                            "who": root.get("user") or "someone"})]
         for reply in sorted(replies.get(root["id"], []), key=lambda c: c.get("created_at") or ""):
-            thread += ["  " + part for part in spaced(
+            thread.append((["  " + part for part in spaced(
                 [("↳ " + (reply.get("user") or "someone"), "1"), (when(reply.get("created_at")), "2")],
-                max(1, width - 2), color)]
-            thread += indented(reply.get("body"), width, color, 4)
+                max(1, width - 2), color)] + indented(reply.get("body"), width, color, 4),
+                {"kind": "thread", "id": root["id"], "where": where,
+                 "who": reply.get("user") or "someone"}))
         items.append((root.get("created_at") or "", thread))
     items.sort(key=lambda item: item[0])
 
-    lines += [""] + spaced([("Comments", "1"), (str(len(items)), "2")], width, color, "  ")
+    count = sum(len(comments) for _, comments in items)
+    lines += [""] + spaced([("Comments", "1"), (str(count), "2")], width, color, "  ")
     if inline is None:
         lines.append(paint(fit("  Couldn't load the inline review comments", width), "31", color))
     if not items:
         lines.append(paint("  No comments", "2", color))
-    for _, item in items:
-        lines += [""] + item
-    return lines
+    spans = []    # (first line, end) of each comment, for moving between them.
+    targets = []  # How to reply to each comment, in the same order.
+    for _, comments in items:
+        lines.append("")
+        for comment, target in comments:
+            spans.append((len(lines), len(lines) + len(comment)))
+            targets.append(target)
+            lines += comment
+    return lines, spans, targets
 
 
 def render_ticket(issue, width, color):
@@ -765,6 +860,7 @@ KEYS = {
     b"h": "minimize", b"\033": "escape", b"/": "comment", b"e": "edit",
     b"\033[D": "minimize", b"\033OD": "minimize",
     b"\004": "half_down", b"\025": "half_up",
+    b"n": "next_comment", b"N": "prev_comment", b"?": "reply",
     b"gg": "first", b"G": "last", b"r": "refresh", b"q": "quit",
 }
 
@@ -813,9 +909,15 @@ def post_comment(target, body):
         if not result["commentCreate"]["success"]:
             raise TicketsError("Linear didn't save the comment")
         return
+    if target["kind"] == "github_reply":  # A reply in an inline review thread.
+        command = [find_gh(), "api", "-X", "POST", target["reply_path"], "--input", "-"]
+        body_input = json.dumps({"body": body})
+    else:
+        command = [find_gh(), "pr", "comment", target["url"], "--body-file", "-"]
+        body_input = body
     try:
-        result = subprocess.run([find_gh(), "pr", "comment", target["url"], "--body-file", "-"],
-                                input=body.encode("utf-8"), capture_output=True, timeout=30)
+        result = subprocess.run(command, input=body_input.encode("utf-8"),
+                                capture_output=True, timeout=30)
     except subprocess.TimeoutExpired:
         raise TicketsError("GitHub took too long to answer")
     if result.returncode:
@@ -824,25 +926,30 @@ def post_comment(target, body):
         raise TicketsError("gh: " + message.strip())
 
 
-def edit_text(name, text):
-    """Let the person write text in their editor; return it, or None if they cancel."""
+def edit_text(name, text, template=""):
+    """Let the person write text in their editor; return it, or None if they cancel.
+
+    The editor starts with text, or else template; leaving just the template cancels.
+    """
     command = shlex.split(os.environ.get("VISUAL") or os.environ.get("EDITOR") or "")
     if not command:
         nvim = shutil.which("nvim") or "/opt/homebrew/bin/nvim"
         command = [nvim if os.access(nvim, os.X_OK) else "vi"]
     # The file name tells the editor it's markdown and shows what's being commented on.
     folder = tempfile.mkdtemp(prefix="tickets-")
-    path = os.path.join(folder, re.sub(r"[^\w.#-]", "-", name) + "-comment.md")
+    path = os.path.join(folder, re.sub(r"[^\w.#-]", "-", name) + ".md")
     try:
         with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
-            file.write(text)
+            file.write(text or template)
         try:
             finished = subprocess.run(command + [path]).returncode == 0
         except OSError:
             raise TicketsError("Couldn't start the editor %s" % command[0])
         with open(path) as file:
             written = file.read().strip()
-        return written if finished and written else None
+        if not finished or not written or (template and written == template.strip()):
+            return None
+        return written
     finally:
         shutil.rmtree(folder, ignore_errors=True)
 
@@ -912,6 +1019,8 @@ class Screen:
             action = "minimize"
         if action == "comment" and not self.picker:
             return self.start_comment()
+        if action == "reply" and self.pr:
+            return self.start_reply()
         if self.pr:
             return self.press_in_pr(action)
         if self.pr_choice:
@@ -967,6 +1076,30 @@ class Screen:
             self.compose = {"kind": "linear", "issue": issue,
                             "name": issue["identifier"], "text": ""}
 
+    def start_reply(self):
+        """Reply to the selected comment: in its thread, or by quoting it."""
+        view = self.pr
+        selected = view.get("comment") if view else None
+        if not view or not view["data"] or selected is None or not view.get("targets"):
+            self.notice = "Select a comment with n first"
+            return
+        data, target = view["data"], view["targets"][selected]
+        owner, repo = re.match(r"https://github\.com/([^/]+)/([^/]+)/", data["url"]).groups()
+        name = "%s#%s" % (repo, data["number"])
+        if target["kind"] == "thread":
+            self.compose = {
+                "kind": "github_reply", "url": data["url"], "name": name, "text": "",
+                "file": name + "-reply", "who": target["who"], "where": target["where"],
+                "reply_path": "repos/%s/%s/pulls/%s/comments/%s/replies" % (
+                    owner, repo, data["number"], target["id"])}
+        else:
+            # Conversation comments have no threads on GitHub, so quote the comment.
+            quoted = "\n".join("> " + line if line else ">"
+                               for line in clean_html(target["body"]).splitlines())
+            self.compose = {"kind": "github", "url": data["url"], "name": name, "text": "",
+                            "file": name + "-reply", "who": target["who"],
+                            "template": quoted + "\n\n" if quoted else ""}
+
     def written(self, target, text):
         """Take what came back from the editor."""
         if text is None:
@@ -999,9 +1132,12 @@ class Screen:
                     post_comment(draft, draft["text"])
                     if self.draft is draft:
                         self.draft = None
-                    where = "the pull request" if draft["kind"] == "github" else "Linear"
-                    self.notice = "Commented on %s in %s" % (draft["name"], where)
-                    if draft["kind"] == "github" and self.pr:
+                    if draft.get("who"):
+                        self.notice = "Replied to %s on %s" % (draft["who"], draft["name"])
+                    else:
+                        where = "the pull request" if draft["kind"] == "github" else "Linear"
+                        self.notice = "Commented on %s in %s" % (draft["name"], where)
+                    if draft["kind"] in ("github", "github_reply") and self.pr:
                         self.load_pr()  # Show the new comment.
                 except TicketsError as error:
                     draft["error"], draft["posting"] = str(error), False
@@ -1048,6 +1184,27 @@ class Screen:
             view["top"] += steps[action]  # lines() keeps this in range.
         elif action == "refresh":
             self.load_pr()
+        elif action in ("next_comment", "prev_comment") and view.get("spans"):
+            spans, selected = view["spans"], view.get("comment")
+            if selected is not None:
+                first, end = spans[min(selected, len(spans) - 1)]
+                if end <= view["top"] or first >= view["top"] + self.room:
+                    selected = None  # Scrolled out of view: carry on from what's on screen.
+            if selected is None:
+                # Start from what's on screen: n takes the first comment from the top
+                # of the screen down, N the last one from the bottom up.
+                if action == "next_comment":
+                    after = [i for i, (first, _) in enumerate(spans) if first >= view["top"]]
+                    selected = after[0] if after else len(spans) - 1
+                else:
+                    before = [i for i, (first, _) in enumerate(spans)
+                              if first < view["top"] + self.room]
+                    selected = before[-1] if before else 0
+            else:
+                step = 1 if action == "next_comment" else -1
+                selected = min(max(selected + step, 0), len(spans) - 1)
+            view["comment"] = selected
+            view["top"] = spans[selected][0] - 1  # Keep the blank line above it in view.
 
     def press_in_pr_choice(self, action):
         choice = self.pr_choice
@@ -1146,7 +1303,10 @@ class Screen:
             view = self.pr
             if view["error"]:
                 return view["error"], True
-            text = "j/k scroll · / comment · r reload · esc back"
+            text = "j/k scroll · n/N comments · / comment · ? reply · r reload · esc back"
+            if view.get("comment") is not None and view.get("spans"):
+                text = "comment %d of %d · %s" % (view["comment"] + 1, len(view["spans"]),
+                                                  text.replace("n/N comments", "n/N"))
             return ("Reloading… · " if view["loading"] and view["data"] else "") + text, False
         if self.pr_choice:
             return "j/k choose · enter open · esc back", False
@@ -1179,14 +1339,28 @@ class Screen:
         self.room = room
         if self.draft:
             draft = self.draft
-            where = "pull request" if draft["kind"] == "github" else "Linear ticket"
-            lines = spaced([("Post this comment on %s %s?" % (where, draft["name"]), "1")],
-                           width, color) + [""] + render_markdown(draft["text"], width, color)
+            if draft["kind"] == "github_reply":
+                question = "Reply to %s on %s in %s?" % (draft["who"], draft["where"], draft["name"])
+            elif draft.get("who"):
+                question = "Post this reply to %s on pull request %s?" % (draft["who"], draft["name"])
+            else:
+                where = "pull request" if draft["kind"] == "github" else "Linear ticket"
+                question = "Post this comment on %s %s?" % (where, draft["name"])
+            lines = spaced([(question, "1")], width, color) + [""] + render_markdown(
+                draft["text"], width, color)
             top = draft["top"] = min(max(draft["top"], 0), max(0, len(lines) - room))
         elif self.pr:
             view = self.pr
             if view["data"]:
-                lines = render_pr(view["data"], width, color)
+                # A two-column margin holds the bar beside the selected comment.
+                lines, view["spans"], view["targets"] = render_pr(
+                    view["data"], max(1, width - 2), color)
+                selected = view.get("comment")
+                if selected is not None and selected >= len(view["spans"]):
+                    selected = view["comment"] = len(view["spans"]) - 1 if view["spans"] else None
+                first, end = view["spans"][selected] if selected is not None else (0, 0)
+                lines = [(paint(COMMENT_BAR, "35;1", color) if first <= index < end else "  ") + line
+                         for index, line in enumerate(lines)]
             else:
                 name = view["pr"]["metadata"]
                 lines = [fit("Loading %s#%s…" % (name.get("repoName") or "PR", name["number"]), width)
@@ -1258,7 +1432,8 @@ def live(interval, is_held=None, on_latch=None):
                 sys.stdout.write("\033[?25h\033[?1049l")
                 sys.stdout.flush()
                 try:
-                    screen.written(target, edit_text(target["name"], target["text"]))
+                    screen.written(target, edit_text(target.get("file") or target["name"] + "-comment",
+                                                     target["text"], target.get("template", "")))
                 except TicketsError as error:
                     screen.notice = str(error)
                 finally:
