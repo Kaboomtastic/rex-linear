@@ -1,6 +1,6 @@
 # rex-linear
 
-`tickets` shows the Linear tickets assigned to you, grouped into In Progress, In Review and Todo, in a terminal view built for [Rex](https://www.superlogical.com/rex). From that view you can read a ticket, change its status, read its linked GitHub pull request (reviewers, checks, and every comment with the code it's on), comment on the ticket or the PR, reply to review comments, and copy the ticket as a prompt for a coding agent.
+`tickets` shows the Linear tickets assigned to you, grouped into In Progress, In Review and Todo, in a terminal view built for [Rex](https://www.superlogical.com/rex). From that view you can read a ticket, create one, change its status, read its linked GitHub pull request (reviewers, checks, every comment with the code it's on, and the full diff), comment on the ticket or the PR, reply to review comments, review the PR, and copy the ticket as a prompt for a coding agent.
 
 It's a single Python script with no dependencies beyond what macOS ships with.
 
@@ -67,17 +67,25 @@ In Rex, cmd+i opens the live view in a floating pane. Press it again, or `q`, to
 | Esc or `h` | | Back to the list | Back |
 | `g` | Open the linked PR | Open the linked PR | |
 | `u` | Change the status | Change the status | |
+| `c` | Create a ticket | Create a ticket | |
 | `y` | | Copy as a prompt | |
-| `n` `N` | | | Select the next or previous comment |
+| Tab | | | Switch between Comments and Diff |
+| `n` `N` | | | Select the next or previous comment; in Diff, jump between files |
+| `s` | | | In Diff, switch between unified and split |
+| `R` | | | Review: approve, request changes or comment |
 | `/` | Comment on the ticket | Comment on the ticket | Comment on the PR |
 | `?` | | | Reply to the selected comment |
 | `r` | Refresh | Refresh | Reload the PR |
 | `q` | Quit | Quit | Quit |
 
 - **`g`** opens the PR after a short pause, so `gg` still jumps to the top. With several linked PRs, you choose one first.
+- **`c`** creates a ticket. Your editor opens: the first line is the title and the rest is the description. Then a form lets you change the team, status and assignee before you create it. The team starts as the selected ticket's, the status as Todo and the assignee as you. Enter on the title or description, or `e`, edits them again; Esc discards the ticket.
 - **`u`** lists the team's statuses. Enter saves the change in Linear; Esc cancels.
 - **The PR view** shows the PR's status, its reviewers and where each stands, its checks, and every comment in time order. Inline review comments show the code they're on, with line numbers and added and removed lines in colour.
 - **`n` and `N`** select comments, marked by a bar down the left side. It's only a marker in the view; nothing changes on GitHub.
+- **Tab** switches the PR view between Comments and Diff, the PR's full diff with line numbers. Each keeps its own place.
+- **`s`** in Diff shows the old and new code side by side, and again switches back. Panes narrower than 60 columns stay unified.
+- **`R`** reviews the PR. Choose Approve, Request changes or Comment, then write the review's comment in your editor and confirm it like a comment. Approving without a comment is fine: save the file empty. GitHub doesn't let you approve or request changes on your own PR.
 - **`?`** replies to the selected comment. A reply to an inline review comment goes into its thread. GitHub doesn't thread conversation comments, so for those your editor opens with the comment quoted, and the reply posts as a new PR comment.
 - **`/`** opens your editor. Save and quit to preview the comment, then Enter posts it, `e` edits it again and Esc discards it. Quitting without saving cancels.
 - **`y`** copies the ticket's details, its branch, its linked PRs and its description, ready to paste into Claude Code or another agent.

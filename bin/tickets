@@ -19,11 +19,16 @@ Keys in the live view:
   y                copy the open ticket as a prompt for a coding agent
   g                show the linked pull request: status, checks and every comment
                    (with several, choose one first; r reloads; esc goes back)
-  n N              in a pull request, select the next or previous comment
+  tab              in a pull request, switch between its comments and its diff
+  n N              in a pull request, select the next or previous comment (or file)
+  s                in a pull request's diff, switch between unified and split views
+  R                in a pull request, review it: approve, request changes or comment
   ?                reply to the selected comment, in its thread or by quoting it
   /                write a comment in $EDITOR (nvim by default): on the Linear
                    ticket, or on the pull request in the PR view. Save and quit
                    to preview it, then enter posts, e edits again, esc discards
+  c                create a ticket: write its title and description in $EDITOR,
+                   then set its team, status and assignee (you, by default)
   r, q             refresh, quit
 """
 import argparse
@@ -122,6 +127,22 @@ mutation($issue: String!, $body: String!) {
 UPDATE_STATE = """
 mutation($id: String!, $state: String!) {
   issueUpdate(id: $id, input: { stateId: $state }) { success issue { state { name } } }
+}
+"""
+TEAMS_QUERY = """
+{ viewer { id name teams(first: 100) { nodes { id key name } } } }
+"""
+TEAM_QUERY = """
+query($id: String!) {
+  team(id: $id) {
+    states(first: 100) { nodes { id name type position } }
+    members(first: 250) { nodes { id name displayName active } }
+  }
+}
+"""
+CREATE_ISSUE = """
+mutation($input: IssueCreateInput!) {
+  issueCreate(input: $input) { success issue { identifier url } }
 }
 """
 # Linear's status types in workflow order, and an icon for each.
@@ -447,6 +468,141 @@ def fetch_pr(url):
     data["inlineComments"] = None if inline_code else [
         json.loads(line) for line in inline_out.splitlines() if line.strip()]
     return data
+
+
+def fetch_diff(url):
+    """Fetch a pull request's whole diff with the GitHub CLI."""
+    try:
+        result = subprocess.run([find_gh(), "pr", "diff", url], capture_output=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        raise TicketsError("GitHub took too long to send the diff")
+    if result.returncode:
+        message = next((line for line in result.stderr.decode("utf-8", "replace").splitlines()
+                        if line.strip()), "gh failed")
+        raise TicketsError("gh: " + message.strip())
+    return result.stdout.decode("utf-8", "replace")
+
+
+def parse_diff(text):
+    """Split a unified diff into files and hunks, numbering every line.
+
+    Each file is {path, notes, added, removed, hunks}; each hunk is {header, rows},
+    and each row is (sign, old line number, new line number, code).
+    """
+    files = []
+    hunk = None
+    old = new = 0
+    for line in text.splitlines():
+        start = re.match(r"diff --git a/(.*) b/(.*)$", line)
+        if start:
+            files.append({"path": start[2], "notes": [], "added": 0, "removed": 0, "hunks": []})
+            hunk = None
+            continue
+        if not files:
+            continue
+        file = files[-1]
+        header = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@", line)
+        if header:
+            old, new = int(header[1]), int(header[2])
+            hunk = {"header": line, "rows": []}
+            file["hunks"].append(hunk)
+        elif hunk is None:
+            # File-level notes come before the first hunk.
+            for prefix, note in (("new file mode", "new file"), ("deleted file mode", "deleted"),
+                                 ("rename from ", "renamed from "), ("Binary files", "binary file")):
+                if line.startswith(prefix):
+                    file["notes"].append(note + (line[len(prefix):] if prefix.startswith("rename") else ""))
+        elif not line.startswith("\\"):  # Skip "\ No newline at end of file".
+            sign, code = (line[:1], line[1:]) if line[:1] in "+- " and line else (" ", line)
+            code = code.expandtabs(4)
+            if sign == "-":
+                hunk["rows"].append(("-", old, None, code))
+                old, file["removed"] = old + 1, file["removed"] + 1
+            elif sign == "+":
+                hunk["rows"].append(("+", None, new, code))
+                new, file["added"] = new + 1, file["added"] + 1
+            else:
+                hunk["rows"].append((" ", old, new, code))
+                old, new = old + 1, new + 1
+    return files
+
+
+SPLIT_MIN_WIDTH = 60  # Narrower than this, a split diff falls back to unified.
+DIFF_COLORS = {"+": "32", "-": "31", " ": "2"}
+
+
+def split_rows(rows):
+    """Pair a hunk's rows side by side: removed lines beside the lines that replaced them."""
+    pairs, index = [], 0
+    while index < len(rows):
+        if rows[index][0] == " ":
+            pairs.append((rows[index], rows[index]))
+            index += 1
+            continue
+        removed, added = [], []
+        while index < len(rows) and rows[index][0] == "-":
+            removed.append(rows[index])
+            index += 1
+        while index < len(rows) and rows[index][0] == "+":
+            added.append(rows[index])
+            index += 1
+        for row in range(max(len(removed), len(added))):
+            pairs.append((removed[row] if row < len(removed) else None,
+                          added[row] if row < len(added) else None))
+    return pairs
+
+
+def render_diff(text, width, color, split=False):
+    """Render a diff, unified or side by side, with a header for each file.
+
+    Returns the lines and the index of each file's header line.
+    """
+    split = split and width >= SPLIT_MIN_WIDTH
+    side = (width - 3) // 2  # Each half of a split view; " │ " sits between them.
+
+    def cell(row, number_at, size):
+        if row is None:
+            return " " * size
+        sign, code = row[0], row[3]
+        text = "%5d %s %s" % (row[number_at], sign, fit(code, max(1, size - 8)))
+        used = sum(map(char_width, text))
+        return paint(text, DIFF_COLORS[sign], color) + " " * max(0, size - used)
+
+    lines, starts = [], []
+    for file in parse_diff(text):
+        if lines:
+            lines.append("")
+        starts.append(len(lines))
+        stats = "  +%d −%d" % (file["added"], file["removed"])
+        lines.append(paint(fit(file["path"], max(1, width - len(stats))), "36;1", color)
+                     + paint(stats if len(stats) < width else "", "2", color))
+        lines += [paint(fit("  " + note, width), "2", color) for note in file["notes"]]
+        for hunk in file["hunks"]:
+            lines.append(paint(fit(hunk["header"], width), "36", color))
+            if not split:
+                for row in hunk["rows"]:
+                    lines.append(cell(row, 1 if row[0] == "-" else 2, width).rstrip())
+                continue
+            for left, right in split_rows(hunk["rows"]):
+                lines.append(cell(left, 1, side) + paint(" │ ", "2", color)
+                             + cell(right, 2, side).rstrip())
+    if not lines:
+        lines.append(paint(fit("No changes", width), "2", color))
+    return lines, starts
+
+
+# The review choices R offers: (key, name, what it does).
+REVIEWS = [
+    ("approve", "Approve", "approve the changes; the comment is optional"),
+    ("request_changes", "Request changes", "ask for changes before this merges"),
+    ("comment", "Comment", "leave feedback without approving"),
+]
+REVIEW_FLAGS = {"approve": "--approve", "request_changes": "--request-changes",
+                "comment": "--comment"}
+REVIEW_QUESTIONS = {"approve": "Approve %s?", "request_changes": "Request changes on %s?",
+                    "comment": "Submit a review comment on %s?"}
+REVIEW_DONE = {"approve": "Approved %s", "request_changes": "Requested changes on %s",
+               "comment": "Reviewed %s with a comment"}
 
 
 HTML_TAGS = ("details|summary|p|div|span|sub|sup|a|b|i|strong|em|code|pre|table|thead|"
@@ -995,7 +1151,7 @@ KEYS = {
     b"h": "minimize", b"\033": "escape", b"/": "comment", b"e": "edit",
     b"\033[D": "minimize", b"\033OD": "minimize",
     b"\004": "half_down", b"\025": "half_up",
-    b"n": "next_comment", b"N": "prev_comment", b"?": "reply",
+    b"n": "next_comment", b"N": "prev_comment", b"?": "reply", b"\t": "tab", b"s": "split", b"R": "review", b"c": "create",
     b"gg": "first", b"G": "last", b"r": "refresh", b"q": "quit",
 }
 
@@ -1008,10 +1164,61 @@ def split_keys(data):
 def load_states(issue):
     """Return the statuses of a ticket's team, in workflow order."""
     data = graphql(api_key(), STATES_QUERY, {"id": issue.get("id") or issue["identifier"]})
+    return sort_states(data["issue"]["team"]["states"]["nodes"])
+
+
+def sort_states(states):
     order = list(STATE_TYPES)
-    return sorted(data["issue"]["team"]["states"]["nodes"], key=lambda state: (
+    return sorted(states, key=lambda state: (
         order.index(state["type"]) if state["type"] in order else len(order),
         state["position"], state["name"]))
+
+
+def load_teams():
+    """Return you and your teams, for a new ticket."""
+    viewer = graphql(api_key(), TEAMS_QUERY)["viewer"]
+    teams = sorted(viewer["teams"]["nodes"], key=lambda team: team["name"].lower())
+    if not teams:
+        raise TicketsError("You aren't in any Linear team, so there's nowhere to create a ticket")
+    return {"id": viewer["id"], "name": viewer["name"]}, teams
+
+
+def load_team(team):
+    """Return a team's statuses, in workflow order, and its active members by name."""
+    data = graphql(api_key(), TEAM_QUERY, {"id": team["id"]})["team"]
+    members = [m for m in data["members"]["nodes"] if m["active"]]
+    for member in members:
+        # Someone who never set a name has their email address as one.
+        if "@" in member["name"] and member.get("displayName"):
+            member["name"] = member["displayName"]
+    members.sort(key=lambda member: member["name"].lower())
+    return {"states": sort_states(data["states"]["nodes"]), "members": members}
+
+
+def create_issue(form):
+    """Create a ticket in Linear and return its identifier."""
+    ticket = {"teamId": form["team"]["id"], "title": form["title"], "stateId": form["state"]["id"]}
+    if form["description"]:
+        ticket["description"] = form["description"]
+    if form["assignee"]:
+        ticket["assigneeId"] = form["assignee"]["id"]
+    result = graphql(api_key(), CREATE_ISSUE, {"input": ticket})["issueCreate"]
+    if not result["success"] or not result["issue"]:
+        raise TicketsError("Linear didn't create the ticket")
+    return result["issue"]["identifier"]
+
+
+# The editor's starting text for a new ticket. It's removed from what's written.
+TICKET_HINT = ("<!-- The first line is the ticket's title and the rest is its description."
+               " Save an empty file to cancel. -->")
+FORM_ROWS = ["title", "description", "team", "state", "assignee", "create"]
+
+
+def split_ticket_text(text):
+    """Split what was written for a new ticket into its title and description."""
+    text = text.replace(TICKET_HINT, "").strip()
+    title, _, description = text.partition("\n")
+    return title.strip().lstrip("#").strip(), description.strip()
 
 
 def set_state(issue, state):
@@ -1044,7 +1251,12 @@ def post_comment(target, body):
         if not result["commentCreate"]["success"]:
             raise TicketsError("Linear didn't save the comment")
         return
-    if target["kind"] == "github_reply":  # A reply in an inline review thread.
+    if target["kind"] == "github_review":
+        command = [find_gh(), "pr", "review", target["url"], REVIEW_FLAGS[target["review"]]]
+        if body:
+            command += ["--body-file", "-"]
+        body_input = body
+    elif target["kind"] == "github_reply":  # A reply in an inline review thread.
         command = [find_gh(), "api", "-X", "POST", target["reply_path"], "--input", "-"]
         body_input = json.dumps({"body": body})
     else:
@@ -1062,9 +1274,11 @@ def post_comment(target, body):
 
 
 def edit_text(name, text, template=""):
-    """Let the person write text in their editor; return it, or None if they cancel.
+    """Let the person write text in their editor.
 
-    The editor starts with text, or else template; leaving just the template cancels.
+    The editor starts with text, or else template. Returns what they wrote, "" if they
+    left it empty or left just the template, or None if the editor failed or quit with
+    an error (as :cq does).
     """
     command = shlex.split(os.environ.get("VISUAL") or os.environ.get("EDITOR") or "")
     if not command:
@@ -1082,9 +1296,9 @@ def edit_text(name, text, template=""):
             raise TicketsError("Couldn't start the editor %s" % command[0])
         with open(path) as file:
             written = file.read().strip()
-        if not finished or not written or (template and written == template.strip()):
+        if not finished:
             return None
-        return written
+        return "" if template and written == template.strip() else written
     finally:
         shutil.rmtree(folder, ignore_errors=True)
 
@@ -1116,6 +1330,11 @@ class Screen:
         self.picker = None
         self.pr = None        # The pull request view, if open.
         self.pr_choice = None # The chooser shown first when a ticket has several PRs.
+        self.split_diff = False  # Show diffs side by side; s switches.
+        self.review_choice = None  # The cursor in R's review options, while they're shown.
+        self.form = None      # A new ticket being filled in.
+        self.teams = None     # (you, your teams), loaded the first time you create a ticket.
+        self.team_info = {}   # Team id: its statuses and members.
         self.compose = None   # A comment target the live loop should open the editor for.
         self.draft = None     # A written comment waiting to be posted or discarded.
         self.notice = ""      # Shown in the footer until the next key.
@@ -1150,8 +1369,16 @@ class Screen:
         self.notice = ""
         if self.draft:
             return self.press_in_draft(action)
+        if self.review_choice is not None:
+            return self.press_in_review_choice(action)
+        if self.form:
+            return self.press_in_form(action)
         if action == "escape":
             action = "minimize"
+        if action == "review" and self.pr:
+            if self.pr["data"]:
+                self.review_choice = 0
+            return
         if action == "comment" and not self.picker:
             return self.start_comment()
         if action == "reply" and self.pr:
@@ -1183,6 +1410,8 @@ class Screen:
                 (i for i in self.order if i["identifier"] == self.selected), None)
             if issue:
                 self.open_pr(issue)
+        elif action == "create":
+            self.start_ticket()
         elif action == "copy" and self.expanded:
             try:
                 copy_to_clipboard(ticket_prompt(self.expanded))
@@ -1211,9 +1440,240 @@ class Screen:
             self.compose = {"kind": "linear", "issue": issue,
                             "name": issue["identifier"], "text": ""}
 
+    # --- New tickets ---
+
+    def start_ticket(self, title="", description=""):
+        text = title + ("\n\n" + description if description else "")
+        self.compose = {"kind": "new_ticket", "name": "new-ticket", "file": "new-ticket",
+                        "text": text + "\n\n" + TICKET_HINT + "\n" if text else "",
+                        "template": "\n\n" + TICKET_HINT + "\n"}
+
+    def written_ticket(self, text):
+        title, description = split_ticket_text(text or "")
+        form = self.form
+        if not title:
+            if form:
+                self.notice = "Kept the title and description: a ticket needs a title"
+            else:
+                self.notice = "Ticket discarded"
+            return
+        if form:
+            form["title"], form["description"] = title, description
+            return
+        issue = self.expanded or next(
+            (i for i in self.order if i["identifier"] == self.selected), None)
+        self.form = {"title": title, "description": description, "team": None, "state": None,
+                     "assignee": None, "row": FORM_ROWS.index("create"), "choosing": None,
+                     "loading": "Loading your teams…", "saving": False, "error": "",
+                     "team_hint": ((issue or {}).get("team") or {}).get("name")}
+        form = self.form
+
+        def work():
+            try:
+                if self.teams is None:
+                    self.teams = load_teams()
+                me, teams = self.teams
+                team = next((t for t in teams if t["name"] == form["team_hint"]), teams[0])
+                form["assignee"] = me  # You, by default.
+                self.choose_team(form, team, in_background=False)
+            except TicketsError as error:
+                form["loading"], form["error"] = "", str(error)
+        self.in_background(work)
+
+    def choose_team(self, form, team, in_background=True):
+        """Switch the form to a team, keeping the status and assignee where they fit."""
+        form["team"], form["loading"], form["error"] = team, "Loading %s…" % team["name"], ""
+
+        def work():
+            try:
+                if team["id"] not in self.team_info:
+                    self.team_info[team["id"]] = load_team(team)
+                if form["team"] is not team:
+                    return  # Another team was chosen meanwhile.
+                info = self.team_info[team["id"]]
+                states = info["states"]
+                same = [s for s in states if form["state"] and s["name"] == form["state"]["name"]]
+                # Todo, not the team's default (often Backlog), so the ticket shows in this list.
+                todo = [s for s in states if s["type"] == "unstarted"]
+                form["state"] = (same or todo or states or [None])[0]
+                me = self.teams[0]
+                if form["assignee"] and form["assignee"]["id"] != me["id"] and not any(
+                        m["id"] == form["assignee"]["id"] for m in info["members"]):
+                    form["assignee"] = me
+                form["loading"] = ""
+            except TicketsError as error:
+                form["loading"], form["error"] = "", str(error)
+        if in_background:
+            self.in_background(work)
+        else:
+            work()
+
+    def form_options(self, field):
+        """The choices for a form field: (label, value) pairs."""
+        form = self.form
+        if field == "team":
+            return [(team["name"], team) for team in self.teams[1]]
+        info = self.team_info.get(form["team"]["id"]) if form["team"] else None
+        if not info:
+            return []
+        if field == "state":
+            return [("%s %s" % (STATE_TYPES.get(s["type"], "?"), s["name"]), s) for s in info["states"]]
+        me = self.teams[0]
+        return ([("Me (%s)" % me["name"], me)]
+                + [(m["name"], m) for m in info["members"] if m["id"] != me["id"]]
+                + [("Unassigned", None)])
+
+    def press_in_form(self, action):
+        form = self.form
+        if form["saving"]:
+            return
+        steps = {"down": 1, "up": -1, "first": -10**6, "last": 10**6,
+                 "half_down": max(1, self.room // 2), "half_up": -max(1, self.room // 2)}
+        choosing = form["choosing"]
+        if choosing:
+            options = self.form_options(choosing["field"])
+            if action in ("escape", "minimize"):
+                form["choosing"] = None
+            elif action in steps:
+                choosing["cursor"] = min(max(choosing["cursor"] + steps[action], 0), len(options) - 1)
+            elif action in ("enter", "expand") and options:
+                value = options[choosing["cursor"]][1]
+                form["choosing"] = None
+                if choosing["field"] == "team":
+                    if value is not form["team"]:
+                        self.choose_team(form, value)
+                else:
+                    form[choosing["field"]] = value
+            return
+        if action in ("escape", "minimize", "quit"):
+            self.form = None
+            self.notice = "Ticket discarded"
+        elif action in steps:
+            form["row"] = min(max(form["row"] + steps[action], 0), len(FORM_ROWS) - 1)
+        elif action in ("enter", "expand", "edit"):
+            row = FORM_ROWS[form["row"]]
+            if row in ("title", "description") or action == "edit":
+                self.start_ticket(form["title"], form["description"])
+            elif form["loading"] or not self.teams:
+                return
+            elif row == "create":
+                self.submit_ticket()
+            else:
+                options = self.form_options(row)
+                values = [value for _, value in options]
+                current = form[row]
+                cursor = next((i for i, v in enumerate(values) if v is current or (
+                    v and current and v["id"] == current["id"])), 0)
+                form["choosing"] = {"field": row, "cursor": cursor}
+
+    def submit_ticket(self):
+        form = self.form
+        if not form["team"] or not form["state"]:
+            return
+        form["saving"], form["error"] = True, ""
+
+        def work():
+            try:
+                identifier = create_issue(form)
+                if self.form is form:
+                    self.form = None
+                self.notice = "Created %s · %s" % (identifier, form["title"])
+                if form["state"]["type"] not in ("unstarted", "started"):
+                    self.notice += " (not listed here: it's in %s)" % form["state"]["name"]
+                self.selected = identifier  # Select it once the list refreshes.
+                self.wants_refresh = True
+            except TicketsError as error:
+                form["error"], form["saving"] = str(error), False
+        self.in_background(work)
+
+    def form_lines(self, width, color):
+        form = self.form
+        choosing = form["choosing"]
+        if choosing:
+            names = {"team": "Team", "state": "Status", "assignee": "Assignee"}
+            lines = [fit("%s for the new ticket:" % names[choosing["field"]], width), ""]
+            for index, (label, _) in enumerate(self.form_options(choosing["field"])):
+                chosen = index == choosing["cursor"]
+                label = fit(label, max(1, width - 2))
+                lines.append((paint("❯ ", "35;1", color) if chosen else "  ")
+                             + (paint(label, "1;7", color) if chosen else label))
+            return lines, choosing["cursor"] + 2
+        me = self.teams[0] if self.teams else None
+        assignee = form["assignee"]
+        if assignee is None:
+            assignee = "Unassigned" if form["team"] else ""
+        else:
+            assignee = ("Me (%s)" % assignee["name"]) if me and assignee["id"] == me["id"] else assignee["name"]
+        description = form["description"].splitlines()
+        values = {
+            "title": form["title"],
+            "description": (description[0] + (" (+%d lines)" % (len(description) - 1)
+                                              if len(description) > 1 else "")) if description else "",
+            "team": form["team"]["name"] if form["team"] else "",
+            "state": "%s %s" % (STATE_TYPES.get(form["state"]["type"], "?"), form["state"]["name"])
+                     if form["state"] else "",
+            "assignee": assignee,
+        }
+        labels = {"title": "Title", "description": "Description", "team": "Team",
+                  "state": "Status", "assignee": "Assignee"}
+        lines = [paint(fit("New ticket", width), "1", color), ""]
+        for index, row in enumerate(FORM_ROWS):
+            chosen = index == form["row"]
+            mark = paint("❯ ", "35;1", color) if chosen else "  "
+            if row == "create":
+                lines.append("")
+                label = fit("Create ticket", max(1, width - 2))
+                lines.append(mark + (paint(label, "1;7", color) if chosen else paint(label, "1", color)))
+                continue
+            value = values[row] or ("…" if form["loading"] and row in ("team", "state", "assignee")
+                                    else "None")
+            value = fit(value, max(1, width - 16))
+            if not values[row]:
+                value = paint(value, "2", color)
+            elif chosen:
+                value = paint(value, "1;7", color)
+            lines.append(mark + paint("%-13s " % labels[row], "2", color) + value)
+        cursor = len(lines) - 1 if FORM_ROWS[form["row"]] == "create" else form["row"] + 2
+        if form["description"]:
+            lines += ["", paint(fit("Description", width), "2", color)]
+            lines += render_markdown(form["description"], width, color)
+        return lines, cursor
+
+    def press_in_review_choice(self, action):
+        if action in ("escape", "minimize", "quit"):
+            self.review_choice = None
+        elif action in ("down", "up"):
+            step = 1 if action == "down" else -1
+            self.review_choice = min(max(self.review_choice + step, 0), len(REVIEWS) - 1)
+        elif action in ("enter", "expand"):
+            review = REVIEWS[self.review_choice][0]
+            self.review_choice = None
+            data = self.pr["data"]
+            name = "%s#%s" % (re.sub(r"^https://github\.com/[^/]+/([^/]+)/.*", r"\1", data["url"]),
+                              data["number"])
+            self.compose = {"kind": "github_review", "review": review, "url": data["url"],
+                            "name": name, "file": name + "-review", "text": "",
+                            "optional": review == "approve"}
+
+    def review_lines(self, width, color):
+        name = "%s#%s" % (re.sub(r"^https://github\.com/[^/]+/([^/]+)/.*", r"\1",
+                                 self.pr["data"]["url"]), self.pr["data"]["number"])
+        lines = [fit("Review %s:" % name, width), ""]
+        for index, (_, label, about) in enumerate(REVIEWS):
+            chosen = index == self.review_choice
+            label = fit(label, max(1, width - 4))
+            lines.append((paint("❯ ", "35;1", color) if chosen else "  ")
+                         + (paint(label, "1;7", color) if chosen else label))
+            lines.append(paint(fit("    " + about, width), "2", color))
+        lines += ["", paint(fit("Then write the review's comment in your editor.", width), "2", color)]
+        return lines
+
     def start_reply(self):
         """Reply to the selected comment: in its thread, or by quoting it."""
         view = self.pr
+        if view and view["tab"] == "diff":
+            self.notice = "Switch to Comments with tab to reply"
+            return
         selected = view.get("comment") if view else None
         if not view or not view["data"] or selected is None or not view.get("targets"):
             self.notice = "Select a comment with n first"
@@ -1237,8 +1697,10 @@ class Screen:
 
     def written(self, target, text):
         """Take what came back from the editor."""
-        if text is None:
-            self.notice = "Comment discarded"
+        if target["kind"] == "new_ticket":
+            return self.written_ticket(text)
+        if text is None or (not text and not target.get("optional")):
+            self.notice = "Review discarded" if target["kind"] == "github_review" else "Comment discarded"
             self.draft = None
             return
         target["text"] = text
@@ -1253,7 +1715,7 @@ class Screen:
                  "first": -10**6, "last": 10**6}
         if action == "escape":
             self.draft = None
-            self.notice = "Comment discarded"
+            self.notice = "Review discarded" if draft["kind"] == "github_review" else "Comment discarded"
         elif action == "edit":
             self.compose = dict(draft)
             self.draft = None
@@ -1267,12 +1729,14 @@ class Screen:
                     post_comment(draft, draft["text"])
                     if self.draft is draft:
                         self.draft = None
-                    if draft.get("who"):
+                    if draft["kind"] == "github_review":
+                        self.notice = REVIEW_DONE[draft["review"]] % draft["name"]
+                    elif draft.get("who"):
                         self.notice = "Replied to %s on %s" % (draft["who"], draft["name"])
                     else:
                         where = "the pull request" if draft["kind"] == "github" else "Linear"
                         self.notice = "Commented on %s in %s" % (draft["name"], where)
-                    if draft["kind"] in ("github", "github_reply") and self.pr:
+                    if draft["kind"] != "linear" and self.pr:
                         self.load_pr()  # Show the new comment.
                 except TicketsError as error:
                     draft["error"], draft["posting"] = str(error), False
@@ -1290,7 +1754,8 @@ class Screen:
             self.pr_choice = {"issue": issue, "prs": prs, "cursor": 0}
 
     def show_pr(self, attachment):
-        self.pr = {"pr": attachment, "data": None, "error": "", "top": 0, "loading": False}
+        self.pr = {"pr": attachment, "data": None, "error": "", "top": 0, "loading": False,
+                   "tab": "comments", "diff": None, "diff_top": 0, "diff_loading": False}
         self.load_pr()
 
     def load_pr(self):
@@ -1308,6 +1773,46 @@ class Screen:
                 view["loading"] = False
         self.in_background(work)
 
+    def load_diff(self):
+        view = self.pr
+        if not view or view["diff_loading"]:
+            return
+        view["diff_loading"] = True
+
+        def work():
+            try:
+                view["diff"], view["diff_error"] = fetch_diff(view["pr"]["url"]), ""
+                view["diff_lines"] = None  # Render again at the next draw.
+            except TicketsError as error:
+                view["diff_error"] = str(error)
+            finally:
+                view["diff_loading"] = False
+        self.in_background(work)
+
+    def press_in_diff(self, action):
+        view = self.pr
+        half = max(1, self.room // 2)
+        steps = {"down": 1, "up": -1, "half_down": half, "half_up": -half,
+                 "first": -10**6, "last": 10**6}
+        starts = view.get("diff_starts") or []
+        if action in steps:
+            view["diff_top"] += steps[action]  # lines() keeps this in range.
+        elif action == "split":
+            self.split_diff = not self.split_diff
+            # Stay on the same file: the new layout moves every line.
+            at = len([start for start in starts if start <= view["diff_top"]]) - 1
+            view["diff_file"] = max(at, 0)
+        elif action == "refresh":
+            self.load_diff()
+        elif action == "next_comment":  # n and N move between files here.
+            later = [start for start in starts if start > view["diff_top"]]
+            if later:
+                view["diff_top"] = later[0]
+        elif action == "prev_comment":
+            earlier = [start for start in starts if start < view["diff_top"]]
+            if earlier:
+                view["diff_top"] = earlier[-1]
+
     def press_in_pr(self, action):
         view = self.pr
         half = max(1, self.room // 2)
@@ -1315,6 +1820,12 @@ class Screen:
                  "first": -10**6, "last": 10**6}
         if action == "minimize":
             self.pr = None  # Back to the chooser if there was one, else the ticket.
+        elif action == "tab":
+            view["tab"] = "diff" if view["tab"] == "comments" else "comments"
+            if view["tab"] == "diff" and view["diff"] is None:
+                self.load_diff()
+        elif view["tab"] == "diff":
+            self.press_in_diff(action)
         elif action in steps:
             view["top"] += steps[action]  # lines() keeps this in range.
         elif action == "refresh":
@@ -1427,18 +1938,47 @@ class Screen:
         if held:
             return "release to close", False
         if self.draft:
+            review = self.draft["kind"] == "github_review"
             if self.draft["posting"]:
-                return "Posting…", False
+                return "Submitting…" if review else "Posting…", False
             if self.draft["error"]:
                 return self.draft["error"] + " · enter retry · e edit · esc discard", True
-            return "enter post · e edit · esc discard", False
+            return "enter %s · e edit · esc discard" % ("submit" if review else "post"), False
         if self.notice and not (self.pr and self.pr["error"]):
             return self.notice, False
+        if self.form:
+            form = self.form
+            if form["saving"]:
+                return "Creating…", False
+            if form["error"]:
+                return form["error"] + " · esc discard", True
+            if form["loading"]:
+                return form["loading"], False
+            if form["choosing"]:
+                return "j/k choose · enter pick · esc back", False
+            row = FORM_ROWS[form["row"]]
+            action = {"title": "edit in your editor", "description": "edit in your editor",
+                      "create": "create the ticket"}.get(row, "change")
+            return "j/k move · enter %s · e edit text · esc discard" % action, False
+        if self.pr and self.review_choice is not None:
+            return "j/k choose · enter write the comment · esc cancel", False
         if self.pr:
             view = self.pr
             if view["error"]:
                 return view["error"], True
-            text = "j/k scroll · n/N comments · / comment · ? reply · r reload · esc back"
+            if view["tab"] == "diff":
+                starts = view.get("diff_starts") or []
+                at = len([start for start in starts if start <= view["diff_top"]])
+                text = "j/k scroll · n/N files · s %s · tab comments · / comment · R review · esc back" % (
+                    "unified" if self.split_diff else "split")
+                if self.split_diff and self.room and shutil.get_terminal_size().columns - 1 < SPLIT_MIN_WIDTH:
+                    text = "too narrow for split · " + text
+                if starts:
+                    text = "file %d of %d · %s" % (max(at, 1), len(starts), text)
+                if view.get("diff_error"):
+                    return view["diff_error"], True
+                return ("Loading… · " if view["diff_loading"] and view["diff"] else "") + text, False
+            text = "j/k scroll · n/N comments · tab diff · / comment · ? reply · R review · esc back"
             if view.get("comment") is not None and view.get("spans"):
                 text = "comment %d of %d · %s" % (view["comment"] + 1, len(view["spans"]),
                                                   text.replace("n/N comments", "n/N"))
@@ -1452,8 +1992,8 @@ class Screen:
         if self.notice:
             return self.notice, False
         if self.expanded:
-            return "j/k scroll · g PR · / comment · u status · y copy prompt · esc minimize", False
-        return "j/k move · enter expand · g PR · / comment · u status · r refresh · q quit", False
+            return "j/k scroll · g PR · / comment · u status · y copy prompt · c new · esc minimize", False
+        return "j/k move · enter expand · g PR · / comment · u status · c new ticket · q quit", False
 
     def picker_lines(self, width, color):
         picker = self.picker
@@ -1469,23 +2009,31 @@ class Screen:
                 paint("  current", "2", color) if current else ""))
         return lines
 
-    def lines(self, issues, width, room, color):
-        """Return the visible lines and a scroll position such as 40%."""
-        self.room = room
-        if self.draft:
-            draft = self.draft
-            if draft["kind"] == "github_reply":
-                question = "Reply to %s on %s in %s?" % (draft["who"], draft["where"], draft["name"])
-            elif draft.get("who"):
-                question = "Post this reply to %s on pull request %s?" % (draft["who"], draft["name"])
+    def pr_lines(self, width, room, color):
+        """The pull request view: a tab bar on top, then the comments or the diff."""
+        view = self.pr
+        bar = []
+        if room >= 4:
+            bar = [" ".join(paint(" %s " % name, "1;7" if view["tab"] == key else "2", color)
+                            for key, name in (("comments", "Comments"), ("diff", "Diff"))), ""]
+        room = self.room = max(1, room - len(bar))
+        if view["tab"] == "diff":
+            if view["diff"] is not None:
+                layout = (width, self.split_diff)
+                if view.get("diff_lines") is None or view.get("diff_layout") != layout:
+                    view["diff_lines"], view["diff_starts"] = render_diff(
+                        view["diff"], width, color, self.split_diff)
+                    view["diff_layout"] = layout
+                    if view.get("diff_file") is not None and view["diff_starts"]:
+                        file = min(view.pop("diff_file"), len(view["diff_starts"]) - 1)
+                        view["diff_top"] = view["diff_starts"][file]
+                lines = view["diff_lines"]
+            elif view.get("diff_error"):
+                lines = [paint(fit(view["diff_error"], width), "31", color)]
             else:
-                where = "pull request" if draft["kind"] == "github" else "Linear ticket"
-                question = "Post this comment on %s %s?" % (where, draft["name"])
-            lines = spaced([(question, "1")], width, color) + [""] + render_markdown(
-                draft["text"], width, color)
-            top = draft["top"] = min(max(draft["top"], 0), max(0, len(lines) - room))
-        elif self.pr:
-            view = self.pr
+                lines = [fit("Loading the diff…", width)]
+            top = view["diff_top"] = min(max(view["diff_top"], 0), max(0, len(lines) - room))
+        else:
             if view["data"]:
                 # A two-column margin holds the bar beside the selected comment.
                 lines, view["spans"], view["targets"] = render_pr(
@@ -1501,6 +2049,35 @@ class Screen:
                 lines = [fit("Loading %s#%s…" % (name.get("repoName") or "PR", name["number"]), width)
                          if not view["error"] else ""]
             top = view["top"] = min(max(view["top"], 0), max(0, len(lines) - room))
+        hidden = len(lines) - room
+        return bar + lines[top:top + room], "%d%% · " % (100 * top // hidden) if hidden > 0 else ""
+
+    def lines(self, issues, width, room, color):
+        """Return the visible lines and a scroll position such as 40%."""
+        self.room = room
+        if self.draft:
+            draft = self.draft
+            if draft["kind"] == "github_review":
+                question = REVIEW_QUESTIONS[draft["review"]] % draft["name"]
+            elif draft["kind"] == "github_reply":
+                question = "Reply to %s on %s in %s?" % (draft["who"], draft["where"], draft["name"])
+            elif draft.get("who"):
+                question = "Post this reply to %s on pull request %s?" % (draft["who"], draft["name"])
+            else:
+                where = "pull request" if draft["kind"] == "github" else "Linear ticket"
+                question = "Post this comment on %s %s?" % (where, draft["name"])
+            body = (render_markdown(draft["text"], width, color) if draft["text"]
+                    else [paint("No comment", "2", color)])
+            lines = spaced([(question, "1")], width, color) + [""] + body
+            top = draft["top"] = min(max(draft["top"], 0), max(0, len(lines) - room))
+        elif self.form:
+            lines, cursor_line = self.form_lines(width, color)
+            top = min(max(0, cursor_line - room + 1), max(0, len(lines) - room))
+        elif self.pr and self.review_choice is not None:
+            lines = self.review_lines(width, color)
+            top = 0
+        elif self.pr:
+            return self.pr_lines(width, room, color)
         elif self.pr_choice:
             lines = self.pr_choice_lines(width, color)
             cursor_line = self.pr_choice["cursor"] + 2
