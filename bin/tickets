@@ -61,7 +61,7 @@ import unicodedata
 import urllib.error
 import urllib.request
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 API_URL = "https://api.linear.app/graphql"
 # Where new releases are announced. Set TICKETS_NO_UPDATE_CHECK=1 to never ask.
 RELEASES_URL = "https://api.github.com/repos/Kaboomtastic/rex-linear/releases/latest"
