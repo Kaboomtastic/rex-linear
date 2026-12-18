@@ -19,14 +19,23 @@ Keys in the live view:
   y                copy the open ticket as a prompt for a coding agent
   g                show the linked pull request: status, checks and every comment
                    (with several, choose one first; r reloads; esc goes back)
+  h j k l          in a pull request, move the cursor a character or a line at a time;
+                   w b by word, 0 $ to the start or end of the line
   tab              in a pull request, switch between its comments and its diff
-  n N              in a pull request, select the next or previous comment (or file)
+  n N              in a pull request, jump to the next or previous comment (or file)
   s                in a pull request's diff, switch between unified and split views
   R                in a pull request, review it: approve, request changes or comment
-  ?                reply to the selected comment, in its thread or by quoting it
+  D                in a pull request, mark a draft ready for review, or turn it back
+                   into a draft
+  M                in an approved pull request, merge it or add it to the merge queue
+  ?                reply to the comment the cursor is in, in its thread or by quoting it
   /                write a comment in $EDITOR (nvim by default): on the Linear
-                   ticket, or on the pull request in the PR view. Save and quit
-                   to preview it, then enter posts, e edits again, esc discards
+                   ticket; on the pull request in the PR view; or, in the PR's diff,
+                   on the line the cursor is on. Save and quit to preview it, then
+                   enter posts, e edits again, esc discards
+  Below the tickets, Review requests lists the open pull requests waiting on your
+  review (with the GitHub CLI); enter opens one in the PR view.
+
   c                create a ticket: write its title and description in $EDITOR,
                    then set its team, status and assignee (you, by default)
   r, q             refresh, quit
@@ -207,22 +216,22 @@ def fetch(key):
         after = page["pageInfo"]["endCursor"]
 
 
-def save_cache(issues):
+def save_cache(issues, path=CACHE):
     """Keep the last result so that the live view has something to show at once."""
     try:
-        os.makedirs(os.path.dirname(CACHE), mode=0o700, exist_ok=True)
-        partial = "%s.%d" % (CACHE, os.getpid())
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        partial = "%s.%d" % (path, os.getpid())
         with open(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as file:
             json.dump(issues, file)
-        os.replace(partial, CACHE)
+        os.replace(partial, path)
     except OSError:
         pass
 
 
-def load_cache():
+def load_cache(path=CACHE):
     """Return (issues, time saved), or (None, "") if there is no usable cache."""
     try:
-        with open(CACHE) as file:
+        with open(path) as file:
             saved = time.localtime(os.fstat(file.fileno()).st_mtime)
             today = saved[:3] == time.localtime()[:3]
             return json.load(file), time.strftime("%H:%M" if today else "%b %d %H:%M", saved)
@@ -427,12 +436,73 @@ def copy_to_clipboard(text):
         raise TicketsError("Couldn't copy to the clipboard")
 
 
+def program_dirs():
+    """Where Homebrew and Nix put programs, for panes started without a login shell's PATH."""
+    user = os.environ.get("USER") or getpass.getuser()
+    state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return [
+        "/opt/homebrew/bin", "/usr/local/bin",                  # Homebrew
+        os.path.expanduser("~/.nix-profile/bin"),               # nix-env and older Home Manager
+        os.path.join(state, "nix/profile/bin"),                 # nix profile
+        "/etc/profiles/per-user/%s/bin" % user,                 # Home Manager in nix-darwin or NixOS
+        "/run/current-system/sw/bin",                           # nix-darwin and NixOS system packages
+        "/nix/var/nix/profiles/default/bin",                    # the default Nix profile
+    ]
+
+
+def find_program(name):
+    """Return the path of a program on PATH or in a Homebrew or Nix folder, or None."""
+    for path in [shutil.which(name)] + [os.path.join(folder, name) for folder in program_dirs()]:
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+class MissingGh(TicketsError):
+    pass
+
+
 def find_gh():
-    # A pane started without a shell may not have Homebrew on its PATH.
-    for gh in (shutil.which("gh"), "/opt/homebrew/bin/gh", "/usr/local/bin/gh"):
-        if gh and os.access(gh, os.X_OK):
-            return gh
-    raise TicketsError("Showing pull requests needs the GitHub CLI: brew install gh")
+    gh = find_program("gh")
+    if not gh:
+        raise MissingGh("Showing pull requests needs the GitHub CLI: brew install gh,"
+                        " or add gh from nixpkgs")
+    return gh
+
+
+REVIEWS_CACHE = os.path.join(os.path.dirname(CACHE), "reviews.json")
+
+
+def fetch_reviews():
+    """The open pull requests where your review is requested, most recently updated first.
+
+    Returns None if the GitHub CLI isn't installed, so the list leaves them out.
+    """
+    try:
+        gh = find_gh()
+    except MissingGh:
+        return None
+    try:
+        result = subprocess.run(
+            [gh, "search", "prs", "--review-requested=@me", "--state=open", "--sort=updated",
+             "--limit=50", "--json", "number,title,url,repository,author,isDraft"],
+            capture_output=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        raise TicketsError("GitHub took too long to list your review requests")
+    if result.returncode:
+        message = next((line for line in result.stderr.decode("utf-8", "replace").splitlines()
+                        if line.strip()), "gh failed")
+        raise TicketsError("gh: " + message.strip())
+    return [{
+        "kind": "review",
+        "identifier": "%s#%d" % (pr["repository"]["nameWithOwner"], pr["number"]),
+        "name": "%s#%d" % (pr["repository"]["name"], pr["number"]),
+        "title": pr["title"], "url": pr["url"], "draft": pr.get("isDraft", False),
+        "author": (pr.get("author") or {}).get("login") or "",
+        # What the PR view needs, in the shape of a Linear attachment.
+        "attachment": {"url": pr["url"], "metadata": {
+            "number": pr["number"], "repoName": pr["repository"]["name"], "status": "open"}},
+    } for pr in json.loads(result.stdout or b"[]")]
 
 
 def fetch_pr(url):
@@ -468,6 +538,127 @@ def fetch_pr(url):
     data["inlineComments"] = None if inline_code else [
         json.loads(line) for line in inline_out.splitlines() if line.strip()]
     return data
+
+
+MERGE_QUERY = """
+query($owner: String!, $repo: String!, $number: Int!) {
+  repository(owner: $owner, name: $repo) {
+    squashMergeAllowed mergeCommitAllowed rebaseMergeAllowed autoMergeAllowed
+    viewerDefaultMergeMethod
+    pullRequest(number: $number) {
+      state isDraft reviewDecision mergeStateStatus headRefOid baseRefName
+      isMergeQueueEnabled isInMergeQueue mergeQueueEntry { position }
+      autoMergeRequest { enabledAt }
+      latestReviews(first: 50) { nodes { state } }
+    }
+  }
+}
+"""
+# Merge methods as GitHub names them -> (what to call it, gh's flag)
+MERGE_METHODS = [("SQUASH", "Squash and merge", "--squash"),
+                 ("MERGE", "Create a merge commit", "--merge"),
+                 ("REBASE", "Rebase and merge", "--rebase")]
+# mergeStateStatus values for which GitHub will merge right now.
+MERGEABLE_NOW = ("CLEAN", "HAS_HOOKS", "UNSTABLE")
+
+
+def fetch_merge_info(url):
+    """What's needed to merge a pull request: its state, the repo's methods, any queue."""
+    owner, repo, number = re.match(r"https://github\.com/([^/]+)/([^/]+)/pull/(\d+)", url).groups()
+    try:
+        result = subprocess.run(
+            [find_gh(), "api", "graphql", "-f", "query=" + MERGE_QUERY, "-F", "owner=" + owner,
+             "-F", "repo=" + repo, "-F", "number=" + number, "--jq", ".data.repository"],
+            capture_output=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        raise TicketsError("GitHub took too long to answer")
+    if result.returncode:
+        raise TicketsError("gh couldn't check whether the pull request can merge")
+    return json.loads(result.stdout)
+
+
+def merge_choices(info):
+    """Return (the question, [(label, gh merge flags, what to say after)]), or raise
+    TicketsError saying why the pull request can't be merged from here."""
+    pr = info["pullRequest"]
+    if pr["state"] != "OPEN":
+        raise TicketsError("This pull request is %s" % pr["state"].lower())
+    if pr["isDraft"]:
+        raise TicketsError("It's a draft: D marks it ready for review first")
+    approved = pr["reviewDecision"] == "APPROVED" or (
+        not pr["reviewDecision"]  # No review required: count any approval.
+        and any(r["state"] == "APPROVED" for r in pr["latestReviews"]["nodes"]))
+    if not approved:
+        why = {"CHANGES_REQUESTED": "changes are requested",
+               "REVIEW_REQUIRED": "it still needs an approving review"}.get(
+            pr["reviewDecision"], "nobody has approved it")
+        raise TicketsError("M merges approved pull requests, and %s" % why)
+    if pr["isInMergeQueue"]:
+        position = (pr.get("mergeQueueEntry") or {}).get("position")
+        raise TicketsError("It's already in the merge queue" + (
+            ", at position %d" % position if position else ""))
+    if pr["autoMergeRequest"]:
+        raise TicketsError("Auto-merge is already on: GitHub merges it when it's ready")
+    status = pr["mergeStateStatus"]
+    if status == "DIRTY":
+        raise TicketsError("It has conflicts with %s to resolve first" % pr["baseRefName"])
+    head = ["--match-head-commit", pr["headRefOid"]]  # Only the commit you've seen.
+    if pr["isMergeQueueEnabled"]:
+        # gh adds it to the queue, or turns on auto-merge until required checks pass.
+        label = ("Add to the merge queue" if status in MERGEABLE_NOW
+                 else "Add to the merge queue once checks pass")
+        return "Add it to %s's merge queue?" % pr["baseRefName"], [
+            (label, head, "Added %s to the merge queue")]
+    allowed = [m for m in MERGE_METHODS if info[{"SQUASH": "squashMergeAllowed",
+               "MERGE": "mergeCommitAllowed", "REBASE": "rebaseMergeAllowed"}[m[0]]]]
+    default = info.get("viewerDefaultMergeMethod")
+    allowed.sort(key=lambda m: m[0] != default)  # Your usual method first.
+    if status in MERGEABLE_NOW:
+        return "Merge it into %s?" % pr["baseRefName"], [
+            (label, [flag] + head, "Merged %s") for _, label, flag in allowed]
+    if not info["autoMergeAllowed"]:
+        raise TicketsError("GitHub won't merge it yet (%s), and auto-merge is off for this repo"
+                           % status.lower().replace("_", " "))
+    return "Merge it into %s once GitHub allows it?" % pr["baseRefName"], [
+        (label + " when ready", [flag, "--auto"] + head, "%s will merge when it's ready")
+        for _, label, flag in allowed]
+
+
+def merge_pr(url, flags):
+    command = [find_gh(), "pr", "merge", url] + flags
+    try:
+        result = subprocess.run(command, capture_output=True, timeout=120, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        raise TicketsError("GitHub took too long to answer")
+    if result.returncode:
+        message = next((line for line in result.stderr.decode("utf-8", "replace").splitlines()
+                        if line.strip()), "gh failed")
+        raise TicketsError("gh: " + message.strip())
+
+
+def set_draft(url, draft):
+    """Mark a pull request ready for review, or turn it back into a draft."""
+    command = [find_gh(), "pr", "ready", url] + (["--undo"] if draft else [])
+    try:
+        result = subprocess.run(command, capture_output=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        raise TicketsError("GitHub took too long to answer")
+    if result.returncode:
+        message = next((line for line in result.stderr.decode("utf-8", "replace").splitlines()
+                        if line.strip()), "gh failed")
+        raise TicketsError("gh: " + message.strip())
+
+
+def fetch_head(url):
+    """The commit a pull request's branch is at, which a line comment has to name."""
+    try:
+        result = subprocess.run([find_gh(), "pr", "view", url, "--json", "headRefOid",
+                                 "--jq", ".headRefOid"], capture_output=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        raise TicketsError("GitHub took too long to answer")
+    if result.returncode:
+        raise TicketsError("gh couldn't find the pull request's latest commit")
+    return result.stdout.decode().strip()
 
 
 def fetch_diff(url):
@@ -552,10 +743,21 @@ def split_rows(rows):
     return pairs
 
 
+ANSI = re.compile(r"\x1b\]8;;.*?\x1b\\|\x1b\[[0-9;]*m")
+WORD = re.compile(r"\w+|[^\w\s]+")
+
+
+def plain_text(line):
+    """A painted line without its colours and links: what the terminal shows."""
+    return ANSI.sub("", line)
+
+
 def render_diff(text, width, color, split=False):
     """Render a diff, unified or side by side, with a header for each file.
 
-    Returns the lines and the index of each file's header line.
+    Returns the lines, the index of each file's header line, and for each code line
+    what a comment there would be on: {line index: {"path", "left", "right", "split_at"}},
+    where left and right are (line number, code) on the old and new side, or None.
     """
     split = split and width >= SPLIT_MIN_WIDTH
     side = (width - 3) // 2  # Each half of a split view; " │ " sits between them.
@@ -568,7 +770,7 @@ def render_diff(text, width, color, split=False):
         used = sum(map(char_width, text))
         return paint(text, DIFF_COLORS[sign], color) + " " * max(0, size - used)
 
-    lines, starts = [], []
+    lines, starts, targets = [], [], {}
     for file in parse_diff(text):
         if lines:
             lines.append("")
@@ -581,14 +783,39 @@ def render_diff(text, width, color, split=False):
             lines.append(paint(fit(hunk["header"], width), "36", color))
             if not split:
                 for row in hunk["rows"]:
+                    targets[len(lines)] = {
+                        "path": file["path"], "split_at": None,
+                        "left": (row[1], row[3]) if row[0] in "- " else None,
+                        "right": (row[2], row[3]) if row[0] in "+ " else None}
                     lines.append(cell(row, 1 if row[0] == "-" else 2, width).rstrip())
                 continue
             for left, right in split_rows(hunk["rows"]):
+                targets[len(lines)] = {
+                    "path": file["path"], "split_at": side + 1,
+                    "left": (left[1], left[3]) if left else None,
+                    "right": (right[2], right[3]) if right else None}
                 lines.append(cell(left, 1, side) + paint(" │ ", "2", color)
                              + cell(right, 2, side).rstrip())
     if not lines:
         lines.append(paint(fit("No changes", width), "2", color))
-    return lines, starts
+    return lines, starts, targets
+
+
+def line_target(target, col):
+    """Which side of a diff line the cursor is on: (side, line number, code), or None.
+
+    A split line has the old code on the left half and the new on the right; a unified
+    line that's in both (unchanged code) counts as the new side, as on GitHub.
+    """
+    if not target:
+        return None
+    left, right = target["left"], target["right"]
+    if target["split_at"] is not None and col < target["split_at"]:
+        order = [("LEFT", left), ("RIGHT", right)]
+    else:
+        order = [("RIGHT", right), ("LEFT", left)]
+    side, found = next(((side, cell) for side, cell in order if cell), (None, None))
+    return (side, found[0], found[1]) if found else None
 
 
 # The review choices R offers: (key, name, what it does).
@@ -916,8 +1143,11 @@ def render_ticket(issue, width, color):
     return lines
 
 
-def render(issues, width, color, selected=None):
-    """Render the list as (line, issue) pairs; issue is None on other lines."""
+def render(issues, width, color, selected=None, reviews=None):
+    """Render the list as (line, item) pairs; item is None on other lines.
+
+    reviews, if given, is {"prs": review requests or None while loading, "error": text}.
+    """
     groups = {normalise(name): [] for name, _, _ in SECTIONS}
     other = {}
     for issue in issues:
@@ -957,6 +1187,44 @@ def render(issues, width, color, selected=None):
         summary = ", ".join("%d %s" % (n, s) for s, n in sorted(other.items()))
         rows += [("", None),
                  (paint(fit("Not shown: " + summary, width), "2", color), None)]
+    if reviews is not None:
+        rows += render_reviews(reviews, width, color, selected)
+    return rows
+
+
+def render_reviews(reviews, width, color, selected):
+    """The Review requests section that follows the tickets."""
+    prs = reviews.get("prs")
+    count = "  %d" % len(prs) if prs is not None else ""
+    heading = fit("⊙ Review requests", max(1, width - len(count)))
+    rows = [("", None), (paint(heading, "35;1", color)
+                         + paint(count if len(heading) + len(count) <= width else "", "2", color), None)]
+    if reviews.get("error") and not prs:
+        rows.append((paint(fit("  " + reviews["error"], width), "31", color), None))
+        return rows
+    if prs is None:
+        rows.append((paint("  loading…", "2", color), None))
+        return rows
+    if not prs:
+        rows.append((paint("  nothing waiting on your review", "2", color), None))
+    name_width = min(max([len(pr["name"]) for pr in prs] or [0]), max(1, width - 4))
+    author_width = min(16, max([len(pr["author"]) for pr in prs] or [0]))
+    if width - name_width - author_width - 6 < 12:
+        author_width = 0  # Too narrow: the title matters more than who opened it.
+    title_width = width - name_width - 4 - (author_width + 2 if author_width else 0)
+    for pr in prs:
+        chosen = pr["identifier"] == selected
+        name = fit(pr["name"], name_width)
+        line = (paint("❯ ", "35;1", color) if chosen else "  ") + link(
+            paint(name, "36", color), pr["url"], color) + " " * (name_width - len(name))
+        if author_width:
+            line += "  " + paint(fit(pr["author"], author_width).ljust(author_width), "2", color)
+        if title_width > 0:
+            draft = "draft " if pr["draft"] else ""
+            title = fit(draft + pr["title"], title_width)
+            line += "  " + (paint(title, "1;7", color) if chosen else (
+                paint(draft, "2", color) + title[len(draft):] if draft else title))
+        rows.append((line, pr))
     return rows
 
 
@@ -1094,7 +1362,13 @@ def use_color():
 
 def show():
     width = shutil.get_terminal_size().columns if sys.stdout.isatty() else 200
-    print("\n".join(line for line, _ in render(fetch(api_key()), width, use_color())))
+    issues = fetch(api_key())
+    try:
+        prs = fetch_reviews()
+        reviews = None if prs is None else {"prs": prs, "error": ""}
+    except TicketsError as error:
+        reviews = {"prs": None, "error": str(error)}
+    print("\n".join(line for line, _ in render(issues, width, use_color(), reviews=reviews)))
     notice = update_notice(network=False)
     if notice:
         print(paint("\n" + notice, "33", use_color()), file=sys.stderr)
@@ -1108,11 +1382,30 @@ class Feed:
         self.error = ""
         self.version = 0
         self.busy = False
+        self.reviews = {"prs": load_cache(REVIEWS_CACHE)[0], "error": ""}
+        self.reviews_busy = False
 
     def refresh(self):
         if not self.busy:
             self.busy = True
             threading.Thread(target=self._run, daemon=True).start()
+        if not self.reviews_busy:
+            self.reviews_busy = True
+            threading.Thread(target=self._run_reviews, daemon=True).start()
+
+    def _run_reviews(self):
+        try:
+            prs = fetch_reviews()
+            if prs is None:
+                self.reviews = None  # No GitHub CLI: leave the section out.
+            else:
+                self.reviews = {"prs": prs, "error": ""}
+                save_cache(prs, REVIEWS_CACHE)
+        except TicketsError as failure:
+            self.reviews = dict(self.reviews or {"prs": None}, error=str(failure))
+        finally:
+            self.version += 1
+            self.reviews_busy = False
 
     def _run(self):
         try:
@@ -1146,12 +1439,13 @@ def shortcut_reader(code):
 KEYS = {
     b"j": "down", b"\033[B": "down", b"\033OB": "down",
     b"k": "up", b"\033[A": "up", b"\033OA": "up",
-    b"l": "expand", b"\r": "enter", b"\n": "enter", b"u": "status", b"y": "copy",
-    b"\033[C": "expand", b"\033OC": "expand",
-    b"h": "minimize", b"\033": "escape", b"/": "comment", b"e": "edit",
-    b"\033[D": "minimize", b"\033OD": "minimize",
+    b"l": "right", b"\r": "enter", b"\n": "enter", b"u": "status", b"y": "copy",
+    b"\033[C": "right", b"\033OC": "right",
+    b"h": "left", b"\033": "escape", b"/": "comment", b"e": "edit",
+    b"\033[D": "left", b"\033OD": "left",
+    b"0": "line_start", b"$": "line_end", b"w": "word_next", b"b": "word_prev",
     b"\004": "half_down", b"\025": "half_up",
-    b"n": "next_comment", b"N": "prev_comment", b"?": "reply", b"\t": "tab", b"s": "split", b"R": "review", b"c": "create",
+    b"n": "next_comment", b"N": "prev_comment", b"?": "reply", b"\t": "tab", b"s": "split", b"R": "review", b"c": "create", b"D": "toggle_draft", b"M": "merge",
     b"gg": "first", b"G": "last", b"r": "refresh", b"q": "quit",
 }
 
@@ -1251,7 +1545,11 @@ def post_comment(target, body):
         if not result["commentCreate"]["success"]:
             raise TicketsError("Linear didn't save the comment")
         return
-    if target["kind"] == "github_review":
+    if target["kind"] == "github_line":  # A comment on one line of the diff.
+        command = [find_gh(), "api", "-X", "POST", target["api_path"], "--input", "-"]
+        body_input = json.dumps({"body": body, "commit_id": target["commit"], "path": target["path"],
+                                 "line": target["line"], "side": target["side"]})
+    elif target["kind"] == "github_review":
         command = [find_gh(), "pr", "review", target["url"], REVIEW_FLAGS[target["review"]]]
         if body:
             command += ["--body-file", "-"]
@@ -1270,6 +1568,10 @@ def post_comment(target, body):
     if result.returncode:
         message = next((line for line in result.stderr.decode("utf-8", "replace").splitlines()
                         if line.strip()), "gh failed")
+        if target["kind"] == "github_line" and "422" in message:
+            # The line isn't in the PR's diff any more, most often after a new push.
+            raise TicketsError("GitHub couldn't place a comment on that line: the PR may have "
+                               "changed since the diff loaded (r reloads it)")
         raise TicketsError("gh: " + message.strip())
 
 
@@ -1282,8 +1584,7 @@ def edit_text(name, text, template=""):
     """
     command = shlex.split(os.environ.get("VISUAL") or os.environ.get("EDITOR") or "")
     if not command:
-        nvim = shutil.which("nvim") or "/opt/homebrew/bin/nvim"
-        command = [nvim if os.access(nvim, os.X_OK) else "vi"]
+        command = [find_program("nvim") or "vi"]
     # The file name tells the editor it's markdown and shows what's being commented on.
     folder = tempfile.mkdtemp(prefix="tickets-")
     path = os.path.join(folder, re.sub(r"[^\w.#-]", "-", name) + ".md")
@@ -1324,7 +1625,8 @@ class Screen:
     """What the live view shows: the list, one expanded ticket, or a status picker."""
 
     def __init__(self):
-        self.order = []       # Tickets in display order.
+        self.order = []       # Tickets, then review requests, in display order.
+        self.reviews = None   # {"prs", "error"} for the Review requests section.
         self.selected = None  # Identifier of the ticket under the cursor.
         self.expanded = None  # The ticket shown in full, if any.
         self.picker = None
@@ -1332,6 +1634,9 @@ class Screen:
         self.pr_choice = None # The chooser shown first when a ticket has several PRs.
         self.split_diff = False  # Show diffs side by side; s switches.
         self.review_choice = None  # The cursor in R's review options, while they're shown.
+        self.draft_change = None   # A pending D in a PR: {"draft": the state to set, ...}.
+        self.merge = None          # M's choices in a PR, while they're shown.
+        self.cursor_at = None      # (screen row, column) of the PR view's cursor.
         self.form = None      # A new ticket being filled in.
         self.teams = None     # (you, your teams), loaded the first time you create a ticket.
         self.team_info = {}   # Team id: its statuses and members.
@@ -1344,10 +1649,11 @@ class Screen:
         self.version = 0      # Goes up when background work changes what to show.
         self.wants_refresh = False
 
-    def update(self, issues):
+    def update(self, issues, reviews=None):
         """Take new data, keeping the cursor on the same ticket if it is still there."""
+        self.reviews = reviews
         old = [issue["identifier"] for issue in self.order]
-        self.order = [issue for _, issue in render(issues, 80, False) if issue]
+        self.order = [issue for _, issue in render(issues, 80, False, reviews=reviews) if issue]
         new = [issue["identifier"] for issue in self.order]
         if self.selected not in new:
             index = old.index(self.selected) if self.selected in old else 0
@@ -1356,6 +1662,11 @@ class Screen:
             for issue in issues:
                 if issue["identifier"] == self.expanded["identifier"]:
                     self.expanded = issue
+
+    def current(self):
+        """The open ticket, or else the selected ticket or review request."""
+        return self.expanded or next(
+            (i for i in self.order if i["identifier"] == self.selected), None)
 
     def in_background(self, work):
         def run():
@@ -1367,10 +1678,21 @@ class Screen:
 
     def press(self, action):
         self.notice = ""
+        if action in ("left", "right", "line_start", "line_end", "word_next", "word_prev"):
+            if self.pr and not self.draft and self.review_choice is None and not self.draft_change \
+                    and not self.merge:
+                return self.move_cursor(action)
+            if action not in ("left", "right"):
+                return
+            action = "minimize" if action == "left" else "expand"  # h and l elsewhere.
         if self.draft:
             return self.press_in_draft(action)
         if self.review_choice is not None:
             return self.press_in_review_choice(action)
+        if self.draft_change:
+            return self.press_in_draft_change(action)
+        if self.merge:
+            return self.press_in_merge(action)
         if self.form:
             return self.press_in_form(action)
         if action == "escape":
@@ -1378,6 +1700,17 @@ class Screen:
         if action == "review" and self.pr:
             if self.pr["data"]:
                 self.review_choice = 0
+            return
+        if action == "merge" and self.pr:
+            return self.start_merge()
+        if action == "toggle_draft" and self.pr:
+            data = self.pr["data"]
+            if not data:
+                return
+            if data.get("state") != "OPEN":
+                self.notice = "Only an open pull request can change between draft and ready"
+                return
+            self.draft_change = {"draft": not data.get("isDraft"), "saving": False, "error": ""}
             return
         if action == "comment" and not self.picker:
             return self.start_comment()
@@ -1399,9 +1732,13 @@ class Screen:
                 index = [i["identifier"] for i in self.order].index(self.selected)
                 index = min(max(index + steps[action], 0), len(self.order) - 1)
                 self.selected = self.order[index]["identifier"]
+        elif action in ("expand", "enter", "pr") and not self.expanded and \
+                (self.current() or {}).get("kind") == "review":
+            self.show_pr(self.current()["attachment"])  # A review request opens its PR.
+        elif action in ("status", "copy") and (self.current() or {}).get("kind") == "review":
+            self.notice = "That's a pull request: enter opens it"
         elif action in ("expand", "enter") and not self.expanded:
-            self.expanded = next(
-                (i for i in self.order if i["identifier"] == self.selected), None)
+            self.expanded = self.current()
             self.ticket_top = 0
         elif action == "minimize":
             self.expanded = None
@@ -1425,7 +1762,19 @@ class Screen:
                 self.open_picker(issue)
 
     def start_comment(self):
-        """Pick what a new comment goes on: the open PR, or else the ticket."""
+        """Pick what a new comment goes on: the line at the cursor in a PR's diff, the
+        open PR, or else the ticket."""
+        if self.pr and self.pr["tab"] == "diff":
+            line = self.diff_target()
+            data = self.pr["data"]
+            if line and data and self.pr.get("diff_head"):
+                owner, repo = re.match(r"https://github\.com/([^/]+)/([^/]+)/", data["url"]).groups()
+                name = "%s#%s" % (repo, data["number"])
+                self.compose = dict(
+                    line, kind="github_line", name=name, text="", commit=self.pr["diff_head"],
+                    api_path="repos/%s/%s/pulls/%s/comments" % (owner, repo, data["number"]),
+                    file="%s-%s-%s" % (name, os.path.basename(line["path"]), line["line"]))
+                return
         if self.pr:
             if not self.pr["data"]:
                 return
@@ -1434,9 +1783,10 @@ class Screen:
                               data["number"])
             self.compose = {"kind": "github", "url": data["url"], "name": name, "text": ""}
             return
-        issue = self.expanded or next(
-            (i for i in self.order if i["identifier"] == self.selected), None)
-        if issue:
+        issue = self.current()
+        if issue and issue.get("kind") == "review":
+            self.compose = {"kind": "github", "url": issue["url"], "name": issue["name"], "text": ""}
+        elif issue:
             self.compose = {"kind": "linear", "issue": issue,
                             "name": issue["identifier"], "text": ""}
 
@@ -1639,6 +1989,103 @@ class Screen:
             lines += render_markdown(form["description"], width, color)
         return lines, cursor
 
+    def pr_name(self):
+        data = self.pr["data"]
+        return "%s#%s" % (re.sub(r"^https://github\.com/[^/]+/([^/]+)/.*", r"\1", data["url"]),
+                          data["number"])
+
+    def press_in_draft_change(self, action):
+        change = self.draft_change
+        if change["saving"]:
+            return
+        if action in ("escape", "minimize", "quit"):
+            self.draft_change = None
+        elif action == "enter":
+            change["saving"], change["error"] = True, ""
+            url, name = self.pr["data"]["url"], self.pr_name()
+
+            def work():
+                try:
+                    set_draft(url, change["draft"])
+                    if self.draft_change is change:
+                        self.draft_change = None
+                    self.notice = ("Turned %s back into a draft" if change["draft"]
+                                   else "Marked %s ready for review") % name
+                    if self.pr:
+                        self.pr["data"]["isDraft"] = change["draft"]  # Until the reload lands.
+                        self.load_pr()
+                except TicketsError as error:
+                    change["error"], change["saving"] = str(error), False
+            self.in_background(work)
+
+    def start_merge(self):
+        if not self.pr["data"]:
+            return
+        merge = self.merge = {"loading": True, "saving": False, "error": "", "cursor": 0,
+                              "question": "", "choices": []}
+        url = self.pr["data"]["url"]
+
+        def work():
+            try:
+                merge["question"], merge["choices"] = merge_choices(fetch_merge_info(url))
+                merge["loading"] = False
+            except TicketsError as error:
+                if self.merge is merge:
+                    self.merge = None
+                self.notice = str(error)
+        self.in_background(work)
+
+    def press_in_merge(self, action):
+        merge = self.merge
+        if merge["saving"]:
+            return
+        if action in ("escape", "minimize", "quit"):
+            self.merge = None
+        elif merge["loading"]:
+            return
+        elif action in ("down", "up"):
+            step = 1 if action == "down" else -1
+            merge["cursor"] = min(max(merge["cursor"] + step, 0), len(merge["choices"]) - 1)
+        elif action in ("enter", "expand"):
+            label, flags, done = merge["choices"][merge["cursor"]]
+            merge["saving"], merge["error"] = True, ""
+            url, name = self.pr["data"]["url"], self.pr_name()
+
+            def work():
+                try:
+                    merge_pr(url, flags)
+                    if self.merge is merge:
+                        self.merge = None
+                    self.notice = done % name
+                    if self.pr:
+                        self.load_pr()
+                except TicketsError as error:
+                    merge["error"], merge["saving"] = str(error), False
+            self.in_background(work)
+
+    def merge_lines(self, width, color):
+        merge = self.merge
+        if merge["loading"]:
+            return [fit("Checking whether %s can merge…" % self.pr_name(), width)]
+        lines = spaced([("%s: %s" % (self.pr_name(), merge["question"]), "1")], width, color) + [""]
+        for index, (label, _, _) in enumerate(merge["choices"]):
+            chosen = index == merge["cursor"]
+            label = fit(label, max(1, width - 2))
+            lines.append((paint("❯ ", "35;1", color) if chosen else "  ")
+                         + (paint(label, "1;7", color) if chosen else label))
+        return lines
+
+    def draft_change_lines(self, width, color):
+        name = self.pr_name()
+        if self.draft_change["draft"]:
+            question = "Turn %s back into a draft?" % name
+            about = "Reviewers stay requested, but GitHub won't merge it until it's ready again."
+        else:
+            question = "Mark %s ready for review?" % name
+            about = "GitHub notifies the requested reviewers."
+        return spaced([(question, "1")], width, color) + [""] + [
+            paint(line, "2", color) for line in wrap(about, width)]
+
     def press_in_review_choice(self, action):
         if action in ("escape", "minimize", "quit"):
             self.review_choice = None
@@ -1676,7 +2123,7 @@ class Screen:
             return
         selected = view.get("comment") if view else None
         if not view or not view["data"] or selected is None or not view.get("targets"):
-            self.notice = "Select a comment with n first"
+            self.notice = "Move the cursor onto a comment to reply (n jumps to the next)"
             return
         data, target = view["data"], view["targets"][selected]
         owner, repo = re.match(r"https://github\.com/([^/]+)/([^/]+)/", data["url"]).groups()
@@ -1729,7 +2176,10 @@ class Screen:
                     post_comment(draft, draft["text"])
                     if self.draft is draft:
                         self.draft = None
-                    if draft["kind"] == "github_review":
+                    if draft["kind"] == "github_line":
+                        self.notice = "Commented on %s:%d in %s" % (
+                            draft["path"], draft["line"], draft["name"])
+                    elif draft["kind"] == "github_review":
                         self.notice = REVIEW_DONE[draft["review"]] % draft["name"]
                     elif draft.get("who"):
                         self.notice = "Replied to %s on %s" % (draft["who"], draft["name"])
@@ -1781,7 +2231,9 @@ class Screen:
 
         def work():
             try:
+                head = fetch_head(view["pr"]["url"])
                 view["diff"], view["diff_error"] = fetch_diff(view["pr"]["url"]), ""
+                view["diff_head"] = head  # Fetched first, so it's never newer than the diff.
                 view["diff_lines"] = None  # Render again at the next draw.
             except TicketsError as error:
                 view["diff_error"] = str(error)
@@ -1789,35 +2241,90 @@ class Screen:
                 view["diff_loading"] = False
         self.in_background(work)
 
-    def press_in_diff(self, action):
+    def cursor(self):
+        """The cursor of the PR view's current tab: its line, column, and the column
+        it returns to on longer lines (as vim's cursor does)."""
         view = self.pr
+        return view.setdefault("cursors", {}).setdefault(
+            view["tab"], {"row": 0, "col": 0, "want": 0})
+
+    def move_cursor(self, action):
+        view, cur = self.pr, self.cursor()
+        plain = view.get("plain") or [""]
+        row = min(cur["row"], len(plain) - 1)
+        text = plain[row]
+        col = min(cur["col"], max(0, len(text) - 1))
+        if action == "left":
+            col = max(0, col - 1)
+        elif action == "right":
+            col = min(max(0, len(text) - 1), col + 1)
+        elif action == "line_start":
+            col = 0
+        elif action == "line_end":
+            col = max(0, len(text) - 1)
+        elif action == "word_next":
+            starts = [m.start() for m in WORD.finditer(text) if m.start() > col]
+            while not starts and row + 1 < len(plain):  # On to the next line with a word.
+                row += 1
+                starts = [m.start() for m in WORD.finditer(plain[row])]
+            col = starts[0] if starts else col
+        elif action == "word_prev":
+            starts = [m.start() for m in WORD.finditer(text) if m.start() < col]
+            while not starts and row > 0:
+                row -= 1
+                starts = [m.start() for m in WORD.finditer(plain[row])]
+            col = starts[-1] if starts else col
+        cur["row"], cur["col"], cur["want"] = row, col, col
+
+    def move_rows(self, action, top_key):
+        """j, k, ctrl-d, ctrl-u, gg and G in the PR view: move the cursor by lines."""
+        view, cur = self.pr, self.cursor()
         half = max(1, self.room // 2)
-        steps = {"down": 1, "up": -1, "half_down": half, "half_up": -half,
-                 "first": -10**6, "last": 10**6}
+        if action in ("half_down", "half_up"):
+            step = half if action == "half_down" else -half
+            cur["row"] += step
+            view[top_key] += step  # Scroll with it, as vim does.
+        elif action in ("down", "up"):
+            cur["row"] += 1 if action == "down" else -1
+        elif action == "first":
+            cur["row"] = 0
+        elif action == "last":
+            cur["row"] = 10**9  # lines() brings it back to the last line.
+        cur["row"] = max(0, cur["row"])
+
+    def diff_target(self):
+        """What a comment at the cursor would be on in the diff, or None."""
+        view, cur = self.pr, self.cursor()
+        found = line_target((view.get("diff_targets") or {}).get(cur["row"]), cur["col"])
+        if not found:
+            return None
+        side, number, code = found
+        return {"path": view["diff_targets"][cur["row"]]["path"], "side": side,
+                "line": number, "code": code}
+
+    def press_in_diff(self, action):
+        view, cur = self.pr, self.cursor()
         starts = view.get("diff_starts") or []
-        if action in steps:
-            view["diff_top"] += steps[action]  # lines() keeps this in range.
+        if action in ("down", "up", "half_down", "half_up", "first", "last"):
+            self.move_rows(action, "diff_top")
         elif action == "split":
             self.split_diff = not self.split_diff
-            # Stay on the same file: the new layout moves every line.
-            at = len([start for start in starts if start <= view["diff_top"]]) - 1
-            view["diff_file"] = max(at, 0)
+            # Find the same line again once the new layout is drawn.
+            view["diff_find"] = self.diff_target() or {
+                "file": max(len([s for s in starts if s <= cur["row"]]) - 1, 0)}
         elif action == "refresh":
             self.load_diff()
-        elif action == "next_comment":  # n and N move between files here.
-            later = [start for start in starts if start > view["diff_top"]]
-            if later:
-                view["diff_top"] = later[0]
-        elif action == "prev_comment":
-            earlier = [start for start in starts if start < view["diff_top"]]
-            if earlier:
-                view["diff_top"] = earlier[-1]
+        elif action in ("next_comment", "prev_comment"):  # n and N move between files here.
+            if action == "next_comment":
+                found = [start for start in starts if start > cur["row"]][:1]
+            else:
+                found = [start for start in starts if start < cur["row"]][-1:]
+            if found:
+                cur["row"], cur["col"], cur["want"] = found[0], 0, 0
+                view["diff_top"] = found[0]
 
     def press_in_pr(self, action):
         view = self.pr
-        half = max(1, self.room // 2)
-        steps = {"down": 1, "up": -1, "half_down": half, "half_up": -half,
-                 "first": -10**6, "last": 10**6}
         if action == "minimize":
             self.pr = None  # Back to the chooser if there was one, else the ticket.
         elif action == "tab":
@@ -1826,31 +2333,24 @@ class Screen:
                 self.load_diff()
         elif view["tab"] == "diff":
             self.press_in_diff(action)
-        elif action in steps:
-            view["top"] += steps[action]  # lines() keeps this in range.
+        elif action in ("down", "up", "half_down", "half_up", "first", "last"):
+            self.move_rows(action, "top")
         elif action == "refresh":
             self.load_pr()
         elif action in ("next_comment", "prev_comment") and view.get("spans"):
-            spans, selected = view["spans"], view.get("comment")
-            if selected is not None:
-                first, end = spans[min(selected, len(spans) - 1)]
-                if end <= view["top"] or first >= view["top"] + self.room:
-                    selected = None  # Scrolled out of view: carry on from what's on screen.
-            if selected is None:
-                # Start from what's on screen: n takes the first comment from the top
-                # of the screen down, N the last one from the bottom up.
-                if action == "next_comment":
-                    after = [i for i, (first, _) in enumerate(spans) if first >= view["top"]]
-                    selected = after[0] if after else len(spans) - 1
-                else:
-                    before = [i for i, (first, _) in enumerate(spans)
-                              if first < view["top"] + self.room]
-                    selected = before[-1] if before else 0
+            # Move the cursor to the start of the next or previous comment.
+            cur, spans = self.cursor(), view["spans"]
+            inside = next((i for i, (first, end) in enumerate(spans)
+                           if first <= cur["row"] < end), None)
+            if action == "next_comment":
+                found = [first for first, _ in spans if first > cur["row"]][:1]
             else:
-                step = 1 if action == "next_comment" else -1
-                selected = min(max(selected + step, 0), len(spans) - 1)
-            view["comment"] = selected
-            view["top"] = spans[selected][0] - 1  # Keep the blank line above it in view.
+                before = spans[inside][0] if inside is not None else cur["row"]
+                found = [first for first, _ in spans if first < before][-1:]
+            if found:
+                cur["row"], cur["col"], cur["want"] = found[0], 2, 2
+                if not view["top"] < found[0] < view["top"] + self.room:
+                    view["top"] = found[0] - 1  # Keep the blank line above it in view.
 
     def press_in_pr_choice(self, action):
         choice = self.pr_choice
@@ -1960,6 +2460,22 @@ class Screen:
             action = {"title": "edit in your editor", "description": "edit in your editor",
                       "create": "create the ticket"}.get(row, "change")
             return "j/k move · enter %s · e edit text · esc discard" % action, False
+        if self.pr and self.merge:
+            merge = self.merge
+            if merge["saving"]:
+                return "Merging…", False
+            if merge["error"]:
+                return merge["error"] + " · enter retry · esc cancel", True
+            if merge["loading"]:
+                return "esc cancel", False
+            return "j/k choose · enter do it · esc cancel", False
+        if self.pr and self.draft_change:
+            change = self.draft_change
+            if change["saving"]:
+                return "Saving…", False
+            if change["error"]:
+                return change["error"] + " · enter retry · esc cancel", True
+            return "enter confirm · esc cancel", False
         if self.pr and self.review_choice is not None:
             return "j/k choose · enter write the comment · esc cancel", False
         if self.pr:
@@ -1968,8 +2484,10 @@ class Screen:
                 return view["error"], True
             if view["tab"] == "diff":
                 starts = view.get("diff_starts") or []
-                at = len([start for start in starts if start <= view["diff_top"]])
-                text = "j/k scroll · n/N files · s %s · tab comments · / comment · R review · esc back" % (
+                at = len([start for start in starts if start <= self.cursor()["row"]])
+                line = self.diff_target()
+                text = "%s · hjkl move · n/N files · s %s · tab comments · R review · esc back" % (
+                    "/ comment on line %d" % line["line"] if line else "/ comment on the PR",
                     "unified" if self.split_diff else "split")
                 if self.split_diff and self.room and shutil.get_terminal_size().columns - 1 < SPLIT_MIN_WIDTH:
                     text = "too narrow for split · " + text
@@ -1978,7 +2496,10 @@ class Screen:
                 if view.get("diff_error"):
                     return view["diff_error"], True
                 return ("Loading… · " if view["diff_loading"] and view["diff"] else "") + text, False
-            text = "j/k scroll · n/N comments · tab diff · / comment · ? reply · R review · esc back"
+            data = view["data"] or {}
+            text = "hjkl move · n/N comments · tab diff · / comment · ? reply · R review · %s · esc back" % (
+                "D ready" if data.get("isDraft") else
+                "M merge" if data.get("reviewDecision") == "APPROVED" else "D draft")
             if view.get("comment") is not None and view.get("spans"):
                 text = "comment %d of %d · %s" % (view["comment"] + 1, len(view["spans"]),
                                                   text.replace("n/N comments", "n/N"))
@@ -1993,6 +2514,8 @@ class Screen:
             return self.notice, False
         if self.expanded:
             return "j/k scroll · g PR · / comment · u status · y copy prompt · c new · esc minimize", False
+        if (self.current() or {}).get("kind") == "review":
+            return "j/k move · enter open the PR · / comment on it · c new ticket · q quit", False
         return "j/k move · enter expand · g PR · / comment · u status · c new ticket · q quit", False
 
     def picker_lines(self, width, color):
@@ -2017,47 +2540,88 @@ class Screen:
             bar = [" ".join(paint(" %s " % name, "1;7" if view["tab"] == key else "2", color)
                             for key, name in (("comments", "Comments"), ("diff", "Diff"))), ""]
         room = self.room = max(1, room - len(bar))
+        cur = self.cursor()
         if view["tab"] == "diff":
+            top_key = "diff_top"
             if view["diff"] is not None:
                 layout = (width, self.split_diff)
                 if view.get("diff_lines") is None or view.get("diff_layout") != layout:
-                    view["diff_lines"], view["diff_starts"] = render_diff(
+                    view["diff_lines"], view["diff_starts"], view["diff_targets"] = render_diff(
                         view["diff"], width, color, self.split_diff)
+                    view["diff_plain"] = [plain_text(line) for line in view["diff_lines"]]
                     view["diff_layout"] = layout
-                    if view.get("diff_file") is not None and view["diff_starts"]:
-                        file = min(view.pop("diff_file"), len(view["diff_starts"]) - 1)
-                        view["diff_top"] = view["diff_starts"][file]
-                lines = view["diff_lines"]
-            elif view.get("diff_error"):
-                lines = [paint(fit(view["diff_error"], width), "31", color)]
+                    self.find_diff_line()
+                lines, plain = view["diff_lines"], view["diff_plain"]
             else:
-                lines = [fit("Loading the diff…", width)]
-            top = view["diff_top"] = min(max(view["diff_top"], 0), max(0, len(lines) - room))
+                lines = [paint(fit(view["diff_error"], width), "31", color) if view.get("diff_error")
+                         else fit("Loading the diff…", width)]
+                plain = [plain_text(lines[0])]
         else:
+            top_key = "top"
             if view["data"]:
-                # A two-column margin holds the bar beside the selected comment.
+                # A two-column margin holds the bar beside the comment the cursor is in.
                 lines, view["spans"], view["targets"] = render_pr(
                     view["data"], max(1, width - 2), color)
-                selected = view.get("comment")
-                if selected is not None and selected >= len(view["spans"]):
-                    selected = view["comment"] = len(view["spans"]) - 1 if view["spans"] else None
+                cur["row"] = min(cur["row"], max(0, len(lines) - 1))
+                selected = view["comment"] = next(
+                    (i for i, (first, end) in enumerate(view["spans"]) if first <= cur["row"] < end),
+                    None)
                 first, end = view["spans"][selected] if selected is not None else (0, 0)
+                plain = ["  " + plain_text(line) for line in lines]
                 lines = [(paint(COMMENT_BAR, "35;1", color) if first <= index < end else "  ") + line
                          for index, line in enumerate(lines)]
             else:
                 name = view["pr"]["metadata"]
                 lines = [fit("Loading %s#%s…" % (name.get("repoName") or "PR", name["number"]), width)
                          if not view["error"] else ""]
-            top = view["top"] = min(max(view["top"], 0), max(0, len(lines) - room))
+                plain = [plain_text(lines[0])]
+        view["plain"] = plain
+        # Keep the cursor on a line and a character, and the screen on the cursor.
+        row = cur["row"] = min(max(cur["row"], 0), len(lines) - 1)
+        text = plain[row]
+        cur["col"] = min(cur["want"], max(0, len(text) - 1))
+        top = min(max(view[top_key], row - room + 1), row)
+        top = view[top_key] = min(max(top, 0), max(0, len(lines) - room))
+        self.cursor_at = (len(bar) + row - top, sum(char_width(c) for c in text[:cur["col"]]))
         hidden = len(lines) - room
         return bar + lines[top:top + room], "%d%% · " % (100 * top // hidden) if hidden > 0 else ""
+
+    def find_diff_line(self):
+        """After s changes the layout, put the cursor back on the line it was on."""
+        view = self.pr
+        find = view.pop("diff_find", None)
+        if not find:
+            return
+        cur, rows = self.cursor(), None
+        if "path" in find:
+            key = "left" if find["side"] == "LEFT" else "right"
+            rows = [(index, target) for index, target in sorted(view["diff_targets"].items())
+                    if target["path"] == find["path"] and target[key]
+                    and target[key][0] == find["line"]]
+        if rows:
+            index, target = rows[0]
+            cur["row"] = index
+            # On the same side of a split line; anywhere on a unified one.
+            cur["col"] = cur["want"] = (target["split_at"] + 2 if target["split_at"] is not None
+                                        and find["side"] == "RIGHT" else 0)
+        elif view["diff_starts"]:
+            file = min(find.get("file", 0), len(view["diff_starts"]) - 1)
+            cur["row"], cur["col"], cur["want"] = view["diff_starts"][file], 0, 0
+        view["diff_top"] = max(0, cur["row"] - self.room // 2)
 
     def lines(self, issues, width, room, color):
         """Return the visible lines and a scroll position such as 40%."""
         self.room = room
+        self.cursor_at = None  # Where the PR view's cursor goes on screen, if it's shown.
         if self.draft:
             draft = self.draft
-            if draft["kind"] == "github_review":
+            code = []
+            if draft["kind"] == "github_line":
+                question = "Comment on %s line %d (%s) in %s?" % (
+                    draft["path"], draft["line"], "old" if draft["side"] == "LEFT" else "new",
+                    draft["name"])
+                code = [paint(fit("%5d   %s" % (draft["line"], draft["code"]), width), "2", color), ""]
+            elif draft["kind"] == "github_review":
                 question = REVIEW_QUESTIONS[draft["review"]] % draft["name"]
             elif draft["kind"] == "github_reply":
                 question = "Reply to %s on %s in %s?" % (draft["who"], draft["where"], draft["name"])
@@ -2068,11 +2632,15 @@ class Screen:
                 question = "Post this comment on %s %s?" % (where, draft["name"])
             body = (render_markdown(draft["text"], width, color) if draft["text"]
                     else [paint("No comment", "2", color)])
-            lines = spaced([(question, "1")], width, color) + [""] + body
+            lines = spaced([(question, "1")], width, color) + [""] + code + body
             top = draft["top"] = min(max(draft["top"], 0), max(0, len(lines) - room))
         elif self.form:
             lines, cursor_line = self.form_lines(width, color)
             top = min(max(0, cursor_line - room + 1), max(0, len(lines) - room))
+        elif self.pr and self.draft_change:
+            lines, top = self.draft_change_lines(width, color), 0
+        elif self.pr and self.merge:
+            lines, top = self.merge_lines(width, color), 0
         elif self.pr and self.review_choice is not None:
             lines = self.review_lines(width, color)
             top = 0
@@ -2090,7 +2658,7 @@ class Screen:
             lines = render_ticket(self.expanded, width, color)
             top = self.ticket_top = min(max(self.ticket_top, 0), max(0, len(lines) - room))
         else:
-            rows = render(issues, width, color, self.selected)
+            rows = render(issues, width, color, self.selected, reviews=self.reviews)
             lines = [line for line, _ in rows]
             top = self.list_top
             for index, (_, issue) in enumerate(rows):
@@ -2125,7 +2693,7 @@ def live(interval, is_held=None, on_latch=None):
             screen.version += 1
     threading.Thread(target=check_for_update, daemon=True).start()
     if feed.issues is not None:
-        screen.update(feed.issues)
+        screen.update(feed.issues, feed.reviews)
     next_fetch, seen_version, drawn = 0, 0, None
     was_held, held = False, False
     pending_g = None  # When a lone g was pressed: gg goes to the top, g alone opens the PR.
@@ -2169,7 +2737,7 @@ def live(interval, is_held=None, on_latch=None):
             if feed.version != seen_version:
                 seen_version = feed.version
                 if feed.issues is not None:
-                    screen.update(feed.issues)
+                    screen.update(feed.issues, feed.reviews)
                 drawn = None
 
             size = shutil.get_terminal_size()
@@ -2197,8 +2765,13 @@ def live(interval, is_held=None, on_latch=None):
                 if screen.update_notice and size.lines > 3:
                     notice = "\033[%d;1H%s" % (size.lines - 1, paint(
                         fit(screen.update_notice, width), "33", color))
+                # The PR view's cursor is the terminal's own; elsewhere it stays hidden.
+                at = screen.cursor_at if feed.issues is not None else None
+                cursor = ("\033[%d;%dH\033[?25h" % (at[0] + 1, at[1] + 1) if at and not held
+                          else "\033[?25l")
                 sys.stdout.write("\033[H" + "".join(line + "\033[K\r\n" for line in lines)
-                                 + "\033[J" + notice + "\033[%d;1H%s" % (size.lines, footer))
+                                 + "\033[J" + notice + "\033[%d;1H%s" % (size.lines, footer)
+                                 + cursor)
                 sys.stdout.flush()
 
             wait = 0.03 if is_held or pending_g else 0.2
