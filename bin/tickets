@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Show the Linear tickets assigned to you: In Progress, In Review and Todo.
+"""Show the Linear tickets assigned to you: In Progress, In Review, Todo and Backlog.
 
   tickets          print your tickets once
   tickets watch    live view (r: refresh, q: quit)
@@ -17,8 +17,8 @@ Keys in the live view:
   esc or h         minimize it
   u                change the status: j/k to choose, enter to confirm, esc to cancel
   y                copy the open ticket as a prompt for a coding agent
-  g                show the linked pull request: status, checks and every comment
-                   (with several, choose one first; r reloads; esc goes back)
+  g                show the linked pull request: status, checks, its description and
+                   every comment (with several, choose one first; r reloads; esc goes back)
   h j k l          in a pull request, move the cursor a character or a line at a time;
                    w b by word, 0 $ to the start or end of the line
   tab              in a pull request, switch between its comments and its diff
@@ -34,22 +34,34 @@ Keys in the live view:
                    on the line the cursor is on. Save and quit to preview it, then
                    enter posts, e edits again, esc discards
   Below the tickets, Review requests lists the open pull requests waiting on your
-  review (with the GitHub CLI); enter opens one in the PR view.
+  review, and My pull requests lists your own open ones with where each stands
+  (with the GitHub CLI); enter opens one in the PR view.
 
   c                create a ticket: write its title and description in $EDITOR,
                    then set its team, status and assignee (you, by default)
   r, q             refresh, quit
+
+Images in tickets and pull requests are drawn in terminals that support the kitty graphics
+protocol (Rex, Ghostty, kitty); elsewhere they show as [image: …]. TICKETS_IMAGES=0 turns
+them off and TICKETS_IMAGES=1 turns them on in another terminal.
 """
 import argparse
+import base64
 import datetime
 import ctypes
+import fcntl
 import getpass
+import hashlib
+import html
+import itertools
 import json
+import math
 import shlex
 import os
 import re
 import select
 import shutil
+import struct
 import subprocess
 import tempfile
 import sys
@@ -59,6 +71,7 @@ import time
 import tty
 import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 
 VERSION = "1.2.0"
@@ -80,6 +93,7 @@ SECTIONS = [
     ("In Progress", "◐", "33"),
     ("In Review", "◕", "32"),
     ("Todo", "○", "37"),
+    ("Backlog", "◌", "2"),  # Every backlog-type status, whatever its name.
 ]
 # Pull request status as Linear syncs it -> (label, ANSI colour)
 PR_STATUSES = {
@@ -94,7 +108,7 @@ PR_STATUSES = {
 PR_FIELDS = ",".join([
     "number", "title", "url", "state", "isDraft", "mergeable", "mergeStateStatus",
     "reviewDecision", "headRefName", "baseRefName", "additions", "deletions",
-    "changedFiles", "author", "reviewRequests", "statusCheckRollup", "comments", "reviews",
+    "changedFiles", "author", "reviewRequests", "statusCheckRollup", "comments", "reviews", "body",
 ])
 # Linear priority number -> (label, ANSI colour)
 PRIORITIES = {
@@ -109,11 +123,11 @@ query($after: String) {
   viewer {
     assignedIssues(
       first: 100, after: $after, orderBy: updatedAt,
-      filter: { state: { type: { in: ["unstarted", "started"] } } }
+      filter: { state: { type: { in: ["backlog", "unstarted", "started"] } } }
     ) {
       nodes {
         id identifier title url priority dueDate description branchName
-        state { name } team { name } project { name }
+        state { name type } team { name } project { name }
         labels(first: 10) { nodes { name } }
         attachments(first: 20) { nodes { url title sourceType metadata } }
       }
@@ -239,6 +253,268 @@ def load_cache(path=CACHE):
         return None, ""
 
 
+# --- Images -----------------------------------------------------------------
+# The live view draws the images in tickets and pull requests with the kitty graphics
+# protocol, which Rex, Ghostty and kitty support. Each image is sent to the terminal once and
+# then shown with Unicode placeholders: text cells that the terminal fills with part of the
+# image, so that an image scrolls and is cut off like the lines around it.
+
+IMAGE_DIR = os.path.join(os.path.dirname(CACHE), "images")
+IMAGE_MOST_BYTES = 20 * 1024 * 1024  # Larger downloads aren't shown.
+IMAGE_MOST_PIXELS = 1600  # Larger images are shrunk to this size on their longer side.
+IMAGE_MOST_ROWS = 40      # Taller images are shrunk to fit in this many lines.
+IMAGE_KEEP_DAYS = 30      # Saved images that aren't shown for this long are deleted.
+IMAGE_RETRY = 60          # Seconds before an image that failed to download is tried again.
+PLACEHOLDER = "\U0010EEEE"
+# A placeholder's row and column are the diacritics after it: the first entries of kitty's
+# table (gen/rowcolumn-diacritics.txt), so the most rows an image can take is their number.
+PLACEHOLDER_MARKS = "".join(chr(int(code, 16)) for code in """
+    0305 030D 030E 0310 0312 033D 033E 033F 0346 034A 034B 034C 0350 0351 0352 0357
+    035B 0363 0364 0365 0366 0367 0368 0369 036A 036B 036C 036D 036E 036F 0483 0484
+    0485 0486 0487 0592 0593 0594 0595 0597 0598 0599 059C 059D 059E 059F 05A0 05A1
+""".split())
+PLACEHOLDER_TEXT = re.compile("%s[%s]*" % (PLACEHOLDER, PLACEHOLDER_MARKS))
+MARKDOWN_IMAGE = re.compile(r"!\[([^\]]*)\]\(<?([^)\s>]+)>?(?:\s+\"[^\"]*\")?\)")
+LINKED_IMAGE = re.compile(r"\[(!\[[^\]]*\]\([^)]*\))\]\([^)]*\)")
+IMAGES = None  # The live view's ImageStore, when the terminal can draw images.
+
+
+class ImageError(TicketsError):
+    def __init__(self, message, retry=False):
+        super().__init__(message)
+        self.retry = retry
+
+
+def supports_images():
+    """Whether the terminal can draw images, unless TICKETS_IMAGES turns them on or off."""
+    choice = os.environ.get("TICKETS_IMAGES", "").strip().lower()
+    if choice in ("1", "on", "yes", "0", "off", "no"):
+        return choice in ("1", "on", "yes")
+    terminal = "%s %s" % (os.environ.get("TERM_PROGRAM", ""), os.environ.get("TERM", ""))
+    return any(name in terminal.lower() for name in ("rex", "ghostty", "kitty"))
+
+
+def cell_size():
+    """A character cell's size in pixels, or a guess if the terminal doesn't say."""
+    try:
+        rows, columns, width, height = struct.unpack(
+            "HHHH", fcntl.ioctl(sys.stdout.fileno(), termios.TIOCGWINSZ, b"\0" * 8))
+        if rows and columns and width and height:
+            return width / columns, height / rows
+    except OSError:
+        pass
+    return 10.0, 20.0
+
+
+def png_size(data):
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR":
+        return struct.unpack(">II", data[16:24])
+    return None
+
+
+def to_png(data):
+    """Convert an image to a PNG no larger than IMAGE_MOST_PIXELS, with macOS's sips."""
+    sips = shutil.which("sips") or "/usr/bin/sips"
+    if not os.path.exists(sips):
+        raise ImageError("only PNG images can be shown here")
+    with tempfile.TemporaryDirectory(prefix="tickets-") as folder:
+        source, target = os.path.join(folder, "image"), os.path.join(folder, "image.png")
+        with open(source, "wb") as file:
+            file.write(data)
+        for command in ([sips, "-s", "format", "png", source, "--out", target],
+                        [sips, "-Z", str(IMAGE_MOST_PIXELS), target]):
+            try:
+                done = subprocess.run(command, capture_output=True, timeout=30)
+            except (OSError, subprocess.TimeoutExpired):
+                raise ImageError("couldn't convert this image")
+            with open(target, "rb") as file:
+                png = file.read() if not done.returncode else b""
+            size = png_size(png)
+            if not size:
+                raise ImageError("can't show this kind of image")
+            if max(size) <= IMAGE_MOST_PIXELS:
+                return png
+    return png
+
+
+class ImageStore:
+    """Downloads the images in tickets and pull requests, and draws them."""
+
+    def __init__(self, on_change):
+        self.on_change = on_change  # Called when an image has loaded or failed to.
+        self.images = {}            # Address -> what's known about its image.
+        # Image numbers are the terminal's, shared with anything else run in the pane,
+        # so start somewhere unlikely to be in use.
+        self.ids = itertools.count(1 + int.from_bytes(os.urandom(3), "big") % 0xE00000)
+        self.github_token = None
+        threading.Thread(target=self.prune, daemon=True).start()
+
+    def lines(self, url, alt, width, color):
+        """The lines that show an image: a note while it loads or if it can't be shown."""
+        label = "[image: %s]" % alt if alt else "[image]"
+        if not color:
+            return [fit(label, width)]
+        image = self.images.get(url)
+        if image is None or image["state"] == "failed" and image["retry_at"] <= time.monotonic():
+            image = self.images[url] = {"state": "loading"}
+            threading.Thread(target=self.load, args=(url, image), daemon=True).start()
+        if image["state"] == "loading":
+            return [paint(fit(label + " loading…", width), "2", color)]
+        if image["state"] == "failed":
+            return [link(paint(fit("%s %s" % (label, image["error"]), width), "2", color),
+                         url, color)]
+        columns, rows = image["want"] = self.size(image, width)
+        number = image["id"]
+        start = "\033[38;2;%d;%d;%dm" % (number >> 16, (number >> 8) & 255, number & 255)
+        return [start + PLACEHOLDER + PLACEHOLDER_MARKS[row] + PLACEHOLDER_MARKS[0]
+                + PLACEHOLDER * (columns - 1) + "\033[39m" for row in range(rows)]
+
+    def size(self, image, width):
+        """(columns, rows) to draw an image in: its own size if it fits, and never stretched."""
+        cell_width, cell_height = cell_size()
+        columns = max(1, min(width, math.ceil(image["width"] / cell_width)))
+        rows = max(1, round(columns * cell_width * image["height"] / image["width"] / cell_height))
+        most = min(IMAGE_MOST_ROWS, len(PLACEHOLDER_MARKS))
+        if rows > most:
+            rows = most
+            columns = max(1, min(columns, round(
+                rows * cell_height * image["width"] / image["height"] / cell_width)))
+        return columns, rows
+
+    def load(self, url, image):
+        try:
+            path, (width, height) = self.fetch(url)
+            # next() on a count is atomic, so images loaded at once get different numbers.
+            image.update(path=path, width=width, height=height, id=next(self.ids),
+                         sent=False, placed=None, want=None)
+            image["state"] = "ready"  # Last: the screen reads the rest once it sees this.
+        except TicketsError as error:
+            image["error"] = str(error)
+            image["retry_at"] = time.monotonic() + (
+                IMAGE_RETRY if getattr(error, "retry", False) else float("inf"))
+            image["state"] = "failed"
+        self.on_change()
+
+    def fetch(self, url):
+        """Return (the saved PNG's path, its size), downloading the image if it isn't saved."""
+        path = os.path.join(IMAGE_DIR, hashlib.sha256(url.encode()).hexdigest() + ".png")
+        try:
+            with open(path, "rb") as file:
+                size = png_size(file.read(24))
+            if size:
+                os.utime(path)  # Keeps it from being pruned.
+                return path, size
+        except OSError:
+            pass
+        data = self.download(url)
+        size = png_size(data)
+        if not size or max(size) > IMAGE_MOST_PIXELS:
+            data = to_png(data)
+            size = png_size(data)
+        try:
+            os.makedirs(IMAGE_DIR, mode=0o700, exist_ok=True)
+            partial = "%s.%d.%d" % (path, os.getpid(), threading.get_ident())
+            with open(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as file:
+                file.write(data)
+            os.replace(partial, path)
+        except OSError:
+            raise ImageError("couldn't save this image")
+        return path, size
+
+    def download(self, url):
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme != "https" or not parts.hostname:
+            raise ImageError("isn't an https link")
+        # A file in a repository, linked as github.com/OWNER/REPO/blob/REF/PATH(?raw=true):
+        # github.com only serves it to a browser that's signed in, so fetch it from GitHub's
+        # raw file host, which takes your token.
+        in_repo = re.match(r"/([^/]+)/([^/]+)/(?:blob|raw)/(.+)", parts.path)
+        if parts.hostname == "github.com" and in_repo:
+            url = "https://raw.githubusercontent.com/%s/%s/%s" % in_repo.groups()
+            parts = urllib.parse.urlsplit(url)
+        request = urllib.request.Request(url, headers={"User-Agent": "tickets-cli"})
+        # Uploads to Linear and to GitHub need your sign-in. Each key goes only to its own
+        # site: an unredirected header isn't sent on when the site redirects elsewhere.
+        if parts.hostname == "uploads.linear.app":
+            request.add_unredirected_header("Authorization", api_key())
+        elif parts.hostname == "raw.githubusercontent.com" or parts.hostname == "github.com" and (
+                parts.path.startswith("/user-attachments/")
+                or re.match(r"/[^/]+/[^/]+/assets/", parts.path)):
+            token = self.token()
+            if token:
+                request.add_unredirected_header("Authorization", "token " + token)
+        try:
+            with urllib.request.urlopen(request, timeout=20) as response:
+                if int(response.headers.get("Content-Length") or 0) > IMAGE_MOST_BYTES:
+                    raise ImageError("is too large to show")
+                data = response.read(IMAGE_MOST_BYTES + 1)
+        except urllib.error.HTTPError as error:
+            raise ImageError("couldn't be downloaded (HTTP %d)" % error.code,
+                             retry=error.code >= 500 or error.code == 429)
+        except (OSError, ValueError):
+            raise ImageError("couldn't be downloaded", retry=True)
+        if len(data) > IMAGE_MOST_BYTES:
+            raise ImageError("is too large to show")
+        return data
+
+    def token(self):
+        """Your GitHub CLI token, for images uploaded to GitHub; "" without one."""
+        if self.github_token is None:
+            try:
+                done = subprocess.run([find_gh(), "auth", "token", "--hostname", "github.com"],
+                                      capture_output=True, text=True, timeout=10)
+                self.github_token = done.stdout.strip() if not done.returncode else ""
+            except (TicketsError, OSError, subprocess.TimeoutExpired):
+                self.github_token = ""
+        return self.github_token
+
+    def escapes(self):
+        """What to write before a frame: images not yet sent, and new sizes for them."""
+        out = []
+        for image in list(self.images.values()):
+            if image["state"] != "ready" or not image["want"]:
+                continue
+            if not image["sent"]:
+                try:
+                    with open(image["path"], "rb") as file:
+                        data = base64.standard_b64encode(file.read()).decode()
+                except OSError:
+                    continue
+                chunks = [data[i:i + 4096] for i in range(0, len(data), 4096)] or [""]
+                for index, chunk in enumerate(chunks):
+                    head = "a=t,f=100,t=d,i=%d,q=2," % image["id"] if index == 0 else ""
+                    out.append("\033_G%sm=%d;%s\033\\" % (
+                        head, int(index < len(chunks) - 1), chunk))
+                image["sent"], image["placed"] = True, None
+            if image["placed"] != image["want"]:
+                out.append("\033_Ga=p,U=1,i=%d,p=1,c=%d,r=%d,q=2\033\\" % (
+                    (image["id"],) + image["want"]))
+                image["placed"] = image["want"]
+        return "".join(out)
+
+    def forget(self):
+        """Send every image again: the terminal may drop them when another program runs."""
+        for image in list(self.images.values()):
+            if image["state"] == "ready":
+                image["sent"] = False
+
+    def clear(self):
+        """Free the terminal's copies of the images."""
+        return "".join("\033_Ga=d,d=I,i=%d,q=2\033\\" % image["id"]
+                       for image in list(self.images.values())
+                       if image["state"] == "ready" and image["sent"])
+
+    @staticmethod
+    def prune():
+        cutoff = time.time() - IMAGE_KEEP_DAYS * 24 * 60 * 60
+        try:
+            for entry in os.scandir(IMAGE_DIR):
+                if entry.is_file() and entry.stat().st_mtime < cutoff:
+                    os.remove(entry.path)
+        except OSError:
+            pass
+
+
 # --- Rendering --------------------------------------------------------------
 
 def normalise(status):
@@ -302,8 +578,17 @@ def render_markdown(text, width, color):
         if in_code:
             lines += [paint(part, "36", color) for part in wrap("  " + raw, width, "  ")]
             continue
-        raw = re.sub(r"!\[([^\]]*)\]\([^)]*\)",
-                     lambda m: "[image: %s]" % m[1] if m[1] else "[image]", raw)
+        raw = LINKED_IMAGE.sub(r"\1", raw)  # An image that links somewhere is just the image.
+        pieces = MARKDOWN_IMAGE.split(raw)  # Text, then alt text, address and text again.
+        if IMAGES is not None and len(pieces) > 1:
+            for index in range(0, len(pieces), 3):
+                text = pieces[index] if index == 0 else pieces[index].lstrip()
+                if text.strip():
+                    lines += render_markdown(text, width, color)
+                if index + 2 < len(pieces):
+                    lines += IMAGES.lines(pieces[index + 2], pieces[index + 1], width, color)
+            continue
+        raw = MARKDOWN_IMAGE.sub(lambda m: "[image: %s]" % m[1] if m[1] else "[image]", raw)
         raw = re.sub(r"(?<!\\)\[([^\]]+)\]\(<?([^)>]+)>?\)",
                      lambda m: m[2] if m[1] == m[2] else "%s (%s)" % (m[1], m[2]), raw)
         raw = re.sub(r"\*\*(.+?)\*\*", r"\1", raw)
@@ -503,6 +788,74 @@ def fetch_reviews():
         "attachment": {"url": pr["url"], "metadata": {
             "number": pr["number"], "repoName": pr["repository"]["name"], "status": "open"}},
     } for pr in json.loads(result.stdout or b"[]")]
+
+
+MINE_CACHE = os.path.join(os.path.dirname(CACHE), "mine.json")
+MINE_QUERY = """
+query {
+  search(query: "is:pr is:open author:@me archived:false sort:updated-desc", type: ISSUE,
+         first: 50) {
+    nodes { ... on PullRequest {
+      number title url isDraft reviewDecision mergeable isInMergeQueue
+      autoMergeRequest { enabledAt }
+      repository { name nameWithOwner }
+      commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+    } }
+  }
+}
+"""
+
+
+def pr_status(pr):
+    """The one thing most worth knowing about your own open pull request: (label, colour)."""
+    commits = (pr.get("commits") or {}).get("nodes") or [{}]
+    checks = ((commits[0].get("commit") or {}).get("statusCheckRollup") or {}).get("state")
+    review = pr.get("reviewDecision")
+    if pr.get("isInMergeQueue"):
+        return "queued", "35"
+    if pr.get("autoMergeRequest"):
+        return "auto-merge", "35"
+    if pr.get("isDraft"):
+        return "draft", "2"
+    if pr.get("mergeable") == "CONFLICTING":
+        return "conflicts", "31"
+    if checks in ("FAILURE", "ERROR"):
+        return "checks failed", "31"
+    if review == "CHANGES_REQUESTED":
+        return "changes requested", "31"
+    if checks in ("PENDING", "EXPECTED"):
+        return "checks running", "33"
+    if review == "APPROVED":
+        return "approved", "32"
+    if review == "REVIEW_REQUIRED":
+        return "in review", "33"
+    return "open", "32"
+
+
+def fetch_mine():
+    """Your own open pull requests, most recently updated first, with their status."""
+    try:
+        result = subprocess.run([find_gh(), "api", "graphql", "-f", "query=" + MINE_QUERY],
+                                capture_output=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        raise TicketsError("GitHub took too long to list your pull requests")
+    if result.returncode:
+        message = next((line for line in result.stderr.decode("utf-8", "replace").splitlines()
+                        if line.strip()), "gh failed")
+        raise TicketsError("gh: " + message.strip())
+    try:
+        nodes = json.loads(result.stdout)["data"]["search"]["nodes"]
+    except (ValueError, KeyError, TypeError):
+        raise TicketsError("GitHub's answer about your pull requests wasn't understood")
+    return [{
+        "kind": "review",  # Behaves like a review request: enter opens the PR view.
+        "identifier": "%s#%d" % (pr["repository"]["nameWithOwner"], pr["number"]),
+        "name": "%s#%d" % (pr["repository"]["name"], pr["number"]),
+        "title": pr["title"], "url": pr["url"], "draft": False, "author": "",
+        "status": pr_status(pr),
+        "attachment": {"url": pr["url"], "metadata": {
+            "number": pr["number"], "repoName": pr["repository"]["name"], "status": "open"}},
+    } for pr in nodes if pr.get("url")]
 
 
 def fetch_pr(url):
@@ -749,7 +1102,7 @@ WORD = re.compile(r"\w+|[^\w\s]+")
 
 def plain_text(line):
     """A painted line without its colours and links: what the terminal shows."""
-    return ANSI.sub("", line)
+    return PLACEHOLDER_TEXT.sub("", ANSI.sub("", line))
 
 
 def render_diff(text, width, color, split=False):
@@ -847,9 +1200,19 @@ def clean_html(text):
 def strip_tags(text):
     text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
     text = re.sub(r"<br\s*/?>|</summary>|</p>|</div>", "\n", text, flags=re.I)
-    text = re.sub(r"<img\b[^>]*?\balt=\"([^\"]+)\"[^>]*>", r"[image: \1]", text, flags=re.I)
-    text = re.sub(r"<img\b[^>]*>", "[image]", text, flags=re.I)
+    text = re.sub(r"<img\b[^>]*>", image_markdown, text, flags=re.I)
     return re.sub(r"</?(?:%s)\b[^>]*>" % HTML_TAGS, "", text, flags=re.I)
+
+
+def image_markdown(match):
+    """Turn an HTML image into a Markdown one on its own line, which the view can draw."""
+    def attribute(name):
+        found = re.search(r"\b%s\s*=\s*(\"[^\"]*\"|'[^']*')" % name, match[0], re.I)
+        return html.unescape(found[1][1:-1]).strip() if found else ""
+    alt, source = re.sub(r"[\[\]]", "", attribute("alt")), attribute("src")
+    if not re.match(r"https://\S+$", source):
+        return "[image: %s]" % alt if alt else "[image]"
+    return "\n![%s](%s)\n" % (alt, source.replace("(", "%28").replace(")", "%29"))
 
 
 def when(timestamp):
@@ -1096,14 +1459,24 @@ def render_pr(data, width, color):
         items.append((root.get("created_at") or "", thread))
     items.sort(key=lambda item: item[0])
 
+    spans = []    # (first line, end) of each comment, for moving between them.
+    targets = []  # How to reply to each comment, in the same order.
+    lines.append("")
+    first = len(lines)
+    lines += spaced([("Description", "1")], width, color)
+    description = indented(data.get("body"), width, color, 2)
+    lines += description or [paint("  No description", "2", color)]
+    if description:
+        spans.append((first, len(lines)))
+        targets.append({"kind": "quote", "who": author, "body": data.get("body"),
+                        "description": True})
+
     count = sum(len(comments) for _, comments in items)
     lines += [""] + spaced([("Comments", "1"), (str(count), "2")], width, color, "  ")
     if inline is None:
         lines.append(paint(fit("  Couldn't load the inline review comments", width), "31", color))
     if not items:
         lines.append(paint("  No comments", "2", color))
-    spans = []    # (first line, end) of each comment, for moving between them.
-    targets = []  # How to reply to each comment, in the same order.
     for _, comments in items:
         lines.append("")
         for comment, target in comments:
@@ -1146,20 +1519,25 @@ def render_ticket(issue, width, color):
 def render(issues, width, color, selected=None, reviews=None):
     """Render the list as (line, item) pairs; item is None on other lines.
 
-    reviews, if given, is {"prs": review requests or None while loading, "error": text}.
+    reviews, if given, is {"prs": review requests or None while loading, "error": text,
+    "mine": your own open pull requests or None while loading, "mine_error": text}.
     """
     groups = {normalise(name): [] for name, _, _ in SECTIONS}
     other = {}
     for issue in issues:
         status = issue["state"]["name"]
-        if normalise(status) in groups:
+        if issue["state"].get("type") == "backlog":
+            groups["backlog"].append(issue)
+        elif normalise(status) in groups:
             groups[normalise(status)].append(issue)
         else:
             other[status] = other.get(status, 0) + 1
 
     id_width = max([len(i["identifier"]) for i in issues] or [0])
     label_width = max(len(label) for label, _ in PRIORITIES.values())
-    title_width = max(10, width - id_width - label_width - 6)
+    if width - id_width - label_width - 6 < 10:
+        label_width = 0  # Too narrow: the title matters more than the priority.
+    title_width = width - id_width - 4 - (label_width + 2 if label_width else 0)
 
     rows = []
     for name, icon, code in SECTIONS:
@@ -1168,21 +1546,31 @@ def render(issues, width, color, selected=None, reviews=None):
         group.sort(key=lambda i: i["priority"] or 99)
         if rows:
             rows.append(("", None))
-        rows.append((paint("%s %s" % (icon, name), code + ";1", color)
-                     + paint("  %d" % len(group), "2", color), None))
+        count = "  %d" % len(group)
+        heading = fit("%s %s" % (icon, name), max(1, width - len(count)))
+        rows.append((paint(heading, code + ";1", color)
+                     + paint(count if len(heading) + len(count) <= width else "", "2", color), None))
         if not group:
             rows.append((paint("  nothing here", "2", color), None))
         for issue in group:
             label, label_code = PRIORITIES.get(issue["priority"], ("", "0"))
             identifier = issue["identifier"]
             is_selected = identifier == selected
-            title = fit(issue["title"], title_width)
-            rows.append(("%s%s%s  %s  %s" % (
-                paint("❯ ", "35;1", color) if is_selected else "  ",
-                link(paint(identifier, "36", color), issue["url"], color),
-                " " * (id_width - len(identifier)),
-                paint(label.ljust(label_width), label_code, color),
-                paint(title, "1;7", color) if is_selected else title), issue))
+            # A backlog status with its own name, such as Needs triage, is named too.
+            note = "" if normalise(issue["state"]["name"]) == normalise(name) else \
+                issue["state"]["name"] + " · "
+            shown = fit(identifier, max(1, width - 2))
+            line = (paint("❯ ", "35;1", color) if is_selected else "  ") + link(
+                paint(shown, "36", color), issue["url"], color) + " " * max(0, min(
+                    id_width, width - 2) - len(shown))
+            if label_width:
+                line += "  " + paint(label.ljust(label_width), label_code, color)
+            if title_width > 0:
+                title = fit(note + issue["title"], title_width)
+                note = note[:len(title)]
+                line += "  " + (paint(title, "1;7", color) if is_selected else (
+                    paint(title[:len(note)], "2", color) + title[len(note):] if note else title))
+            rows.append((line, issue))
     if other:
         summary = ", ".join("%d %s" % (n, s) for s, n in sorted(other.items()))
         rows += [("", None),
@@ -1193,37 +1581,49 @@ def render(issues, width, color, selected=None, reviews=None):
 
 
 def render_reviews(reviews, width, color, selected):
-    """The Review requests section that follows the tickets."""
-    prs = reviews.get("prs")
+    """The sections that follow the tickets: Review requests, then My pull requests."""
+    rows = render_pr_section("⊙ Review requests", "35;1", reviews.get("prs"), reviews.get("error"),
+                             "nothing waiting on your review", width, color, selected)
+    if "mine" in reviews:
+        rows += render_pr_section("◇ My pull requests", "34;1", reviews.get("mine"),
+                                  reviews.get("mine_error"), "no open pull requests",
+                                  width, color, selected)
+    return rows
+
+
+def render_pr_section(title, code, prs, error, empty, width, color, selected):
+    """A list of pull requests: each with its author (review requests) or status (yours)."""
     count = "  %d" % len(prs) if prs is not None else ""
-    heading = fit("⊙ Review requests", max(1, width - len(count)))
-    rows = [("", None), (paint(heading, "35;1", color)
+    heading = fit(title, max(1, width - len(count)))
+    rows = [("", None), (paint(heading, code, color)
                          + paint(count if len(heading) + len(count) <= width else "", "2", color), None)]
-    if reviews.get("error") and not prs:
-        rows.append((paint(fit("  " + reviews["error"], width), "31", color), None))
+    if error and not prs:
+        rows.append((paint(fit("  " + error, width), "31", color), None))
         return rows
     if prs is None:
         rows.append((paint("  loading…", "2", color), None))
         return rows
     if not prs:
-        rows.append((paint("  nothing waiting on your review", "2", color), None))
+        rows.append((paint("  " + empty, "2", color), None))
     name_width = min(max([len(pr["name"]) for pr in prs] or [0]), max(1, width - 4))
-    author_width = min(16, max([len(pr["author"]) for pr in prs] or [0]))
-    if width - name_width - author_width - 6 < 12:
-        author_width = 0  # Too narrow: the title matters more than who opened it.
-    title_width = width - name_width - 4 - (author_width + 2 if author_width else 0)
-    for pr in prs:
+    # The second column: who opened a review request, or where your own PR stands.
+    column = [(pr["status"] if pr.get("status") else (pr["author"], "2")) for pr in prs]
+    column_width = min(17, max([len(text) for text, _ in column] or [0]))
+    if width - name_width - column_width - 6 < 12:
+        column_width = 0  # Too narrow: the title matters more.
+    title_width = width - name_width - 4 - (column_width + 2 if column_width else 0)
+    for pr, (text, text_code) in zip(prs, column):
         chosen = pr["identifier"] == selected
         name = fit(pr["name"], name_width)
         line = (paint("❯ ", "35;1", color) if chosen else "  ") + link(
             paint(name, "36", color), pr["url"], color) + " " * (name_width - len(name))
-        if author_width:
-            line += "  " + paint(fit(pr["author"], author_width).ljust(author_width), "2", color)
+        if column_width:
+            line += "  " + paint(fit(text, column_width).ljust(column_width), text_code, color)
         if title_width > 0:
             draft = "draft " if pr["draft"] else ""
-            title = fit(draft + pr["title"], title_width)
-            line += "  " + (paint(title, "1;7", color) if chosen else (
-                paint(draft, "2", color) + title[len(draft):] if draft else title))
+            shown = fit(draft + pr["title"], title_width)
+            line += "  " + (paint(shown, "1;7", color) if chosen else (
+                paint(draft, "2", color) + shown[len(draft):] if draft else shown))
         rows.append((line, pr))
     return rows
 
@@ -1368,6 +1768,11 @@ def show():
         reviews = None if prs is None else {"prs": prs, "error": ""}
     except TicketsError as error:
         reviews = {"prs": None, "error": str(error)}
+    if reviews is not None:
+        try:
+            reviews.update(mine=fetch_mine(), mine_error="")
+        except TicketsError as error:
+            reviews.update(mine=None, mine_error=str(error))
     print("\n".join(line for line, _ in render(issues, width, use_color(), reviews=reviews)))
     notice = update_notice(network=False)
     if notice:
@@ -1382,7 +1787,8 @@ class Feed:
         self.error = ""
         self.version = 0
         self.busy = False
-        self.reviews = {"prs": load_cache(REVIEWS_CACHE)[0], "error": ""}
+        self.reviews = {"prs": load_cache(REVIEWS_CACHE)[0], "error": "",
+                        "mine": load_cache(MINE_CACHE)[0], "mine_error": ""}
         self.reviews_busy = False
 
     def refresh(self):
@@ -1395,14 +1801,23 @@ class Feed:
 
     def _run_reviews(self):
         try:
-            prs = fetch_reviews()
-            if prs is None:
-                self.reviews = None  # No GitHub CLI: leave the section out.
-            else:
-                self.reviews = {"prs": prs, "error": ""}
+            reviews = dict(self.reviews or {"prs": None, "mine": None})
+            try:
+                prs = fetch_reviews()
+                if prs is None:
+                    self.reviews = None  # No GitHub CLI: leave both sections out.
+                    return
+                reviews.update(prs=prs, error="")
                 save_cache(prs, REVIEWS_CACHE)
-        except TicketsError as failure:
-            self.reviews = dict(self.reviews or {"prs": None}, error=str(failure))
+            except TicketsError as failure:
+                reviews["error"] = str(failure)
+            try:
+                mine = fetch_mine()
+                reviews.update(mine=mine, mine_error="")
+                save_cache(mine, MINE_CACHE)
+            except TicketsError as failure:
+                reviews["mine_error"] = str(failure)
+            self.reviews = reviews
         finally:
             self.version += 1
             self.reviews_busy = False
@@ -1626,7 +2041,7 @@ class Screen:
 
     def __init__(self):
         self.order = []       # Tickets, then review requests, in display order.
-        self.reviews = None   # {"prs", "error"} for the Review requests section.
+        self.reviews = None   # Review requests and your own PRs, as render() takes them.
         self.selected = None  # Identifier of the ticket under the cursor.
         self.expanded = None  # The ticket shown in full, if any.
         self.picker = None
@@ -1928,7 +2343,7 @@ class Screen:
                 if self.form is form:
                     self.form = None
                 self.notice = "Created %s · %s" % (identifier, form["title"])
-                if form["state"]["type"] not in ("unstarted", "started"):
+                if form["state"]["type"] not in ("backlog", "unstarted", "started"):
                     self.notice += " (not listed here: it's in %s)" % form["state"]["name"]
                 self.selected = identifier  # Select it once the list refreshes.
                 self.wants_refresh = True
@@ -2501,8 +2916,11 @@ class Screen:
                 "D ready" if data.get("isDraft") else
                 "M merge" if data.get("reviewDecision") == "APPROVED" else "D draft")
             if view.get("comment") is not None and view.get("spans"):
-                text = "comment %d of %d · %s" % (view["comment"] + 1, len(view["spans"]),
-                                                  text.replace("n/N comments", "n/N"))
+                # The description is selected like a comment, but isn't counted as one.
+                skip = int(bool(view["targets"]) and view["targets"][0].get("description", False))
+                text = ("description" if view["comment"] < skip else "comment %d of %d" % (
+                    view["comment"] + 1 - skip, len(view["spans"]) - skip)) + " · " + \
+                    text.replace("n/N comments", "n/N")
             return ("Reloading… · " if view["loading"] and view["data"] else "") + text, False
         if self.pr_choice:
             return "j/k choose · enter open · esc back", False
@@ -2686,6 +3104,11 @@ def live(interval, is_held=None, on_latch=None):
     saved = termios.tcgetattr(stdin)
     feed, screen = Feed(), Screen()
     screen.update_notice = ""
+    global IMAGES
+    if color and supports_images():
+        def redraw():
+            screen.version += 1
+        IMAGES = ImageStore(redraw)
 
     def check_for_update():
         screen.update_notice = update_notice()
@@ -2727,6 +3150,8 @@ def live(interval, is_held=None, on_latch=None):
                     tty.setcbreak(stdin)
                     sys.stdout.write("\033[?1049h\033[?25l")
                     drawn = None
+                    if IMAGES:
+                        IMAGES.forget()
             if pending_g and time.monotonic() - pending_g > G_TIMEOUT:
                 pending_g = None
                 screen.press("pr")
@@ -2769,7 +3194,9 @@ def live(interval, is_held=None, on_latch=None):
                 at = screen.cursor_at if feed.issues is not None else None
                 cursor = ("\033[%d;%dH\033[?25h" % (at[0] + 1, at[1] + 1) if at and not held
                           else "\033[?25l")
-                sys.stdout.write("\033[H" + "".join(line + "\033[K\r\n" for line in lines)
+                images = IMAGES.escapes() if IMAGES else ""  # Before the lines that show them.
+                sys.stdout.write(images + "\033[H"
+                                 + "".join(line + "\033[K\r\n" for line in lines)
                                  + "\033[J" + notice + "\033[%d;1H%s" % (size.lines, footer)
                                  + cursor)
                 sys.stdout.flush()
@@ -2801,7 +3228,7 @@ def live(interval, is_held=None, on_latch=None):
                             drawn = None
     finally:
         termios.tcsetattr(stdin, termios.TCSADRAIN, saved)
-        sys.stdout.write("\033[?25h\033[?1049l")
+        sys.stdout.write((IMAGES.clear() if IMAGES else "") + "\033[?25h\033[?1049l")
         sys.stdout.flush()
 
 
@@ -2857,8 +3284,10 @@ def logout():
         ["/usr/bin/security", "delete-generic-password",
          "-a", getpass.getuser(), "-s", KEYCHAIN_SERVICE],
         capture_output=True)
-    if os.path.exists(CACHE):
-        os.remove(CACHE)
+    for path in (CACHE, REVIEWS_CACHE, MINE_CACHE):
+        if os.path.exists(path):
+            os.remove(path)
+    shutil.rmtree(IMAGE_DIR, ignore_errors=True)
     print("Key removed." if result.returncode == 0 else "No saved key.")
 
 

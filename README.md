@@ -1,6 +1,6 @@
 # rex-linear
 
-`tickets` shows the Linear tickets assigned to you, grouped into In Progress, In Review and Todo, in a terminal view built for [Rex](https://www.superlogical.com/rex). From that view you can read a ticket, create one, change its status, read its linked GitHub pull request (reviewers, checks, every comment with the code it's on, and the full diff), comment on the ticket or the PR, reply to review comments, review the PR, and copy the ticket as a prompt for a coding agent.
+`tickets` shows the Linear tickets assigned to you, grouped into In Progress, In Review, Todo and Backlog, in a terminal view built for [Rex](https://www.superlogical.com/rex). From that view you can read a ticket, create one, change its status, read its linked GitHub pull request (reviewers, checks, every comment with the code it's on, and the full diff), comment on the ticket or the PR, reply to review comments, review the PR, and copy the ticket as a prompt for a coding agent.
 
 It's a single Python script with no dependencies beyond what macOS ships with.
 
@@ -82,10 +82,11 @@ In Rex, cmd+i opens the live view in a floating pane. Press it again, or `q`, to
 | `q` | Quit | Quit | Quit |
 
 - **Review requests**, below the tickets, lists the open PRs where your review is requested, across all repos, newest activity first. They're the same PRs as GitHub's review requests page, team requests included. Enter or `g` opens one in the PR view, where `R` reviews it, and `/` on the row comments on it. A PR leaves the list once you've reviewed it.
+- **My pull requests**, below Review requests, lists your own open PRs, newest activity first, leaving out archived repos. Each shows where it stands: queued, auto-merge, draft, conflicts, checks failed, changes requested, checks running, approved or in review. Enter or `g` opens one in the PR view.
 - **`g`** opens the PR after a short pause, so `gg` still jumps to the top. With several linked PRs, you choose one first.
 - **`c`** creates a ticket. Your editor opens: the first line is the title and the rest is the description. Then a form lets you change the team, status and assignee before you create it. The team starts as the selected ticket's, the status as Todo and the assignee as you. Enter on the title or description, or `e`, edits them again; Esc discards the ticket.
 - **`u`** lists the team's statuses. Enter saves the change in Linear; Esc cancels.
-- **The PR view** shows the PR's status, its reviewers and where each stands, its checks, and every comment in time order. Inline review comments show the code they're on, with line numbers and added and removed lines in colour.
+- **The PR view** shows the PR's status, its reviewers and where each stands, its checks, its description, and every comment in time order. `?` on the description replies by quoting it. Inline review comments show the code they're on, with line numbers and added and removed lines in colour.
 - **The cursor**: the PR view has a cursor you move like vim's: `h` `j` `k` `l`, `w` `b`, `0` `$`, `gg` `G`, `Ctrl-d` `Ctrl-u`. In Comments, the comment the cursor is in gets a bar down its left side, and `n` and `N` jump between comments. Esc goes back, since `h` moves left.
 - **Line comments**: in Diff, `/` on a line of code comments on that line, and the footer says which line. In the split view, the half the cursor is in picks the old or new side. The confirm screen shows the line first. If the PR has changed since the diff loaded, GitHub may refuse the line; `r` reloads the diff.
 - **Tab** switches the PR view between Comments and Diff, the PR's full diff with line numbers. Each keeps its own place.
@@ -96,12 +97,14 @@ In Rex, cmd+i opens the live view in a floating pane. Press it again, or `q`, to
 - **`?`** replies to the comment the cursor is in. A reply to an inline review comment goes into its thread. GitHub doesn't thread conversation comments, so for those your editor opens with the comment quoted, and the reply posts as a new PR comment.
 - **`/`** opens your editor. Save and quit to preview the comment, then Enter posts it, `e` edits it again and Esc discards it. Quitting without saving cancels.
 - **`y`** copies the ticket's details, its branch, its linked PRs and its description, ready to paste into Claude Code or another agent.
+- **Images** in ticket descriptions, PR descriptions and comments are drawn in the view, at their own size or shrunk to fit the pane. This needs a terminal with the kitty graphics protocol: Rex, Ghostty or kitty. Elsewhere, or while an image loads, it shows as `[image: …]`. Set `TICKETS_IMAGES=0` to turn images off, or `TICKETS_IMAGES=1` to try them in another terminal. Images other than PNG are converted with macOS's `sips`.
 
 ## Data and privacy
 
 - The API key lives in the macOS Keychain, under the service name `tickets-cli-linear`. It is only sent to Linear.
 - Once a day, the live view asks GitHub's public API for the latest release. Its answer is kept in `~/Library/Caches/tickets-cli/update.json`.
-- The last ticket list is cached in `~/Library/Caches/tickets-cli/issues.json`, readable only by you, so the view opens instantly. `tickets logout` deletes it.
+- The last ticket list is cached in `~/Library/Caches/tickets-cli/issues.json`, readable only by you, so the view opens instantly. `tickets logout` deletes it, with the other caches below. Review requests and your PRs are cached beside it, in `reviews.json` and `mine.json`.
+- Images are downloaded when you open a ticket or PR that shows them. Images uploaded to Linear are fetched with your API key, which is sent only to `uploads.linear.app`. Images uploaded to GitHub, or committed to a repository, are fetched with `gh`'s token, which is sent only to `github.com` and GitHub's raw file host, `raw.githubusercontent.com`. Neither goes on to the storage those sites redirect to. Other images are fetched from their own site with no sign-in, as a browser would. They're saved in `~/Library/Caches/tickets-cli/images`, readable only by you, and deleted after 30 days unseen.
 - Pull request details come from `gh`, using its own sign-in.
 - Comment drafts are written to a private temporary file, which is deleted when the editor closes.
 - While the cmd+i pop-up is open, it checks whether cmd and I are held down, to close when you let go. It reads nothing else from the keyboard.
